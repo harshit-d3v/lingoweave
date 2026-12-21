@@ -146,6 +146,27 @@ describe('CJK, inline markup inside a sentence', () => {
     // No whitespace text node between the spans, so none appears in the source.
     expect(unit.source).toBe('<0>日本語</0><1>のページ</1>')
   })
+
+  it('redistributes space-separated and CJK-punctuated inline blocks cleanly', () => {
+    document.body.innerHTML = '<p><b>Hello</b> <i>world</i></p>'
+    const spaced = serializeBlock(document.body.firstElementChild as Element, filter) as BlockUnit
+    const jpNoSpace = redistribute(spaced, '<0>こんにちは</0><1>世界</1>') as Map<Text, string>
+    expect(spaced.nodes.map((n) => jpNoSpace.get(n))).toEqual(['こんにちは', '世界'])
+
+    document.body.innerHTML = '<p><a>GitHub</a> · <a>npm</a></p>'
+    const sep = serializeBlock(document.body.firstElementChild as Element, filter) as BlockUnit
+    const jpSep = redistribute(sep, '<0>GitHub</0> ・ <1>npm</1>') as Map<Text, string>
+    expect(sep.nodes.map((n) => jpSep.get(n))).toEqual(['GitHub', 'npm'])
+  })
+
+  it('keeps inline code opaque inside a Japanese sentence block', () => {
+    document.body.innerHTML = '<p>Run <code>npm i</code> to install</p>'
+    const unit = serializeBlock(document.body.firstElementChild as Element, filter) as BlockUnit
+    expect(unit.source).toBe('Run <0/> to install')
+
+    const jp = redistribute(unit, '<0/>を実行してインストールします') as Map<Text, string>
+    expect(unit.nodes.map((n) => jp.get(n))).toEqual(['', 'を実行してインストールします'])
+  })
 })
 
 describe('CJK, end to end', () => {

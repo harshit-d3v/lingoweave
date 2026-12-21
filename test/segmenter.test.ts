@@ -70,9 +70,42 @@ describe('serializeBlock, building one sentence', () => {
     expect(block('<div><p>One</p><p>Two</p></div>')).toBeNull()
   })
 
-  it('declines when an inline child is opted out', () => {
-    expect(block('<p>Made by <b translate="no">Acme</b> today</p>')).toBeNull()
-    expect(block('<p>Run <code>npm i</code> to install</p>')).toBeNull()
+  it('emits opaque void placeholders for opted-out or skipped inline children', () => {
+    const brand = block('<p>Made by <b translate="no">Acme</b> today</p>') as BlockUnit
+    expect(brand.source).toBe('Made by <0/> today')
+    expect(brand.sources).toEqual(['Made by', 'today'])
+    expect(brand.slots).toEqual([0, 1])
+
+    const code = block('<p>Run <code>npm i</code> to install</p>') as BlockUnit
+    expect(code.source).toBe('Run <0/> to install')
+    expect(code.sources).toEqual(['Run', 'to install'])
+
+    const kbd = block('<p>Press <kbd>Ctrl</kbd> to save</p>') as BlockUnit
+    expect(kbd.source).toBe('Press <0/> to save')
+  })
+
+  it('bails when an inline translate="no" child contains a translate="yes" descendant', () => {
+    expect(
+      block('<p>Made by <span translate="no">Acme <b translate="yes">Cloud</b></span> today</p>'),
+    ).toBeNull()
+  })
+
+  it('bails when raw text contains literal numeric tags that would collide with placeholders', () => {
+    expect(block('<p>Use &lt;0&gt; in <b>code</b> examples</p>')).toBeNull()
+    expect(block('<p>Compare &lt;1/&gt; with <b>other</b> values</p>')).toBeNull()
+  })
+
+  it('bails when a single slot mixes accepted text and a non-whitespace unaccepted sibling node', () => {
+    document.body.innerHTML = '<p></p>'
+    const p = document.body.firstElementChild as HTMLElement
+    p.append(
+      document.createTextNode('Only '),
+      document.createTextNode('5'),
+      document.createTextNode(' '),
+      Object.assign(document.createElement('b'), { textContent: 'items' }),
+      document.createTextNode(' left'),
+    )
+    expect(serializeBlock(p, filter)).toBeNull()
   })
 
   it('records each node original so a re-render can be detected later', () => {
@@ -132,6 +165,11 @@ describe('parseSegment, trusting the reply or not', () => {
       { path: '0.1', slot: 0, text: 'italic' },
     ])
   })
+
+  it('rejects swapped sibling placeholders at the same depth (P1.10)', () => {
+    expect(parseSegment('To <1>B</1> from <0>A</0>', new Set([0, 1]))).toBeNull()
+    expect(parseSegment('<0><2>x</2> <1>y</1></0>', new Set([0, 1, 2]))).toBeNull()
+  })
 })
 
 describe('redistribute, writing the sentence back', () => {
@@ -185,6 +223,66 @@ describe('redistribute, writing the sentence back', () => {
 
     expect(unit.nodes.map((n) => result.get(n))).toEqual(['Only ', 'signed-in', ' users can post'])
   })
+
+  it('handles whitespace-only and non-letter slots cleanly without false fallback (P0.3)', () => {
+    // Space-separated inline tags
+    const spaced = block('<p><b>Hello</b> <i>world</i></p>') as BlockUnit
+    const spacedRes = redistribute(spaced, '<0>Hola</0> <1>mundo</1>') as Map<Text, string>
+    expect(spacedRes).not.toBeNull()
+    expect(spaced.nodes.map((n) => spacedRes.get(n))).toEqual(['Hola', 'mundo'])
+
+    // Punctuation separator between inline links (like demo footer)
+    const sep = block('<p><a>GitHub</a> · <a>npm</a></p>') as BlockUnit
+    const sepRes = redistribute(sep, '<0>GitHub</0> · <1>npm</1>') as Map<Text, string>
+    expect(sepRes).not.toBeNull()
+    expect(sep.nodes.map((n) => sepRes.get(n))).toEqual(['GitHub', 'npm'])
+
+    // Styled non-letter price inline tag
+    const price = block('<p>Only <b>$9</b> per <em>mo</em></p>') as BlockUnit
+    const priceRes = redistribute(price, 'Solo <0>$9</0> por <1>mes</1>') as Map<Text, string>
+    expect(priceRes).not.toBeNull()
+    expect(price.nodes.map((n) => priceRes.get(n))).toEqual(['Solo ', ' por ', 'mes'])
+
+    // Reordered currency symbol inside non-letter inline tag still succeeds
+    const priceFr = redistribute(price, 'Seulement <0>9 $</0> par <1>mois</1>') as Map<Text, string>
+    expect(priceFr).not.toBeNull()
+    expect(price.nodes.map((n) => priceFr.get(n))).toEqual(['Seulement ', ' par ', 'mois'])
+
+    // Hallucinated words inside a non-chunk slot still fall back safely (no silent text loss)
+    expect(redistribute(price, 'Solo <0>nueve dólares</0> por <1>mes</1>')).toBeNull()
+
+    // Trailing punctuation node succeeds when punctuation stays, falls back if prose lands there
+    const bang = block('<p>Hello <b>world</b>!</p>') as BlockUnit
+    const bangEs = redistribute(bang, '¡Hola <0>mundo</0>!') as Map<Text, string>
+    expect(bangEs).not.toBeNull()
+    expect(bang.nodes.map((n) => bangEs.get(n))).toEqual(['¡Hola ', 'mundo'])
+    expect(redistribute(bang, '<0>世界</0>こんにちは！')).toBeNull()
+  })
+
+  it('redistributes around opaque ignored inline placeholders and rejects text inside them', () => {
+    const code = block('<p>Run <code>npm i</code> to install</p>') as BlockUnit
+    const es = redistribute(code, 'Ejecuta <0/> para instalar') as Map<Text, string>
+    expect(code.nodes.map((n) => es.get(n))).toEqual(['Ejecuta ', ' para instalar'])
+
+    // Tolerates space before slash or empty paired tag from HTML-mode translators
+    const spacedVoid = redistribute(code, 'Ejecuta <0 /> para instalar') as Map<Text, string>
+    expect(code.nodes.map((n) => spacedVoid.get(n))).toEqual(['Ejecuta ', ' para instalar'])
+    const emptyPaired = redistribute(code, 'Ejecuta <0></0> para instalar') as Map<Text, string>
+    expect(code.nodes.map((n) => emptyPaired.get(n))).toEqual(['Ejecuta ', ' para instalar'])
+
+    // Rejects hallucinated content injected inside an opaque void tag
+    expect(redistribute(code, 'Ejecuta <0>algo</0> para instalar')).toBeNull()
+    expect(redistribute(code, 'Ejecuta <0>123</0> para instalar')).toBeNull()
+  })
+
+  it('rejects swapped or reparented placeholders (P1.10)', () => {
+    const siblings = block('<p>From <b>A</b> to <i>B</i></p>') as BlockUnit
+    expect(redistribute(siblings, 'To <1>B</1> from <0>A</0>')).toBeNull()
+
+    const nestedVoid = block('<p><b>First<br>second</b> and <i>third</i></p>') as BlockUnit
+    // Reparenting <1/> out of <0> alters the DOM structure
+    expect(redistribute(nestedVoid, '<0>Primero segundo</0><1/> y <2>tercero</2>')).toBeNull()
+  })
 })
 
 describe('scan integration', () => {
@@ -213,6 +311,19 @@ describe('scan integration', () => {
 
     expect(units.filter((u) => u.kind === 'block')).toHaveLength(1)
     expect(units.filter((u) => u.kind === 'attribute')).toHaveLength(1)
+  })
+
+  it('keeps opaque inline code intact while scanning attributes on it', () => {
+    document.body.innerHTML = '<p>Press <kbd title="Control key">Ctrl</kbd> to save</p>'
+    const units = scan(document.body, filter).units
+
+    expect(units.filter((u) => u.kind === 'block').map((u) => u.source)).toEqual([
+      'Press <0/> to save',
+    ])
+    expect(units.filter((u) => u.kind === 'attribute').map((u) => u.source)).toEqual([
+      'Control key',
+    ])
+    expect(units.filter((u) => u.kind === 'text')).toHaveLength(0)
   })
 
   it('can be turned off', () => {
@@ -250,6 +361,19 @@ describe('splitLongSource', () => {
   it('never drops characters', () => {
     const source = '句子一。句子二。句子三。'.repeat(20)
     expect(splitLongSource(source, 'zh', 50).join('')).toBe(source)
+  })
+
+  it('never splits UTF-16 surrogate pairs (emoji) across chunk boundaries', () => {
+    const loneSurrogate = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/
+    const source = 'a😀b🎉c🚀'.repeat(10)
+
+    for (const limit of [1, 2, 3, 5, 7]) {
+      const parts = splitLongSource(source, 'en', limit)
+      expect(parts.join('')).toBe(source)
+      for (const part of parts) {
+        expect(loneSurrogate.test(part)).toBe(false)
+      }
+    }
   })
 })
 

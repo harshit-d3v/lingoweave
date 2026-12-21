@@ -41,6 +41,7 @@ export {
   freeDev,
   isDevHost,
   type ChainOptions,
+  type ChainProvider,
   type FreeDevOptions,
 } from './providers/chain.js'
 

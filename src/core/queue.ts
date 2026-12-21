@@ -10,6 +10,8 @@ export interface QueueOptions {
   /** How long to collect strings before dispatching a normal-priority batch. */
   debounce?: number
   onError?: (error: Error, texts: string[]) => void
+  /** Invoked after a batch succeeds with the number of source characters billed. */
+  onBatchSuccess?: (chars: number) => void
 }
 
 interface Job {
@@ -17,8 +19,6 @@ interface Job {
   resolve: (translated: string) => void
   reject: (error: Error) => void
 }
-
-const noop = (): void => {}
 
 /**
  * Batches, de-duplicates and rate-limits work heading for a provider.
@@ -34,44 +34,55 @@ const noop = (): void => {}
  *   jitter turns a burst failure into a slow success instead of blank text.
  */
 export class TranslationQueue {
-  private readonly high: Job[] = []
-  private readonly normal: Job[] = []
-  private readonly inFlightByText = new Map<string, Promise<string>>()
-  private readonly idleWaiters: Array<() => void> = []
+  /** High-priority jobs. */
+  private readonly h: Job[] = []
+  /** Normal-priority jobs. */
+  private readonly n: Job[] = []
+  /** Active/queued promises keyed by text for de-duplication. */
+  private readonly m = new Map<string, Promise<string>>()
+  /** Resolvers waiting for the queue to go idle. */
+  private readonly w: Array<() => void> = []
+  private readonly o: QueueOptions
 
-  private active = 0
-  private timer: ReturnType<typeof setTimeout> | null = null
-  private destroyed = false
+  /** Active batches in flight. */
+  private a = 0
+  /** Active strings in flight. */
+  private s = 0
+  private g = 0
+  private t: ReturnType<typeof setTimeout> | null = null
+  private d = false
 
-  private readonly maxBatchChars: number
-  private readonly maxBatchSize: number
-  private readonly concurrency: number
-  private readonly retries: number
-  private readonly debounce: number
+  /** Max batch chars / size / concurrency / retries / debounce. */
+  private readonly c: number
+  private readonly z: number
+  private readonly l: number
+  private readonly r: number
+  private readonly b: number
 
   /** Characters handed to the provider, the billable number. */
   chars = 0
   requests = 0
   errors = 0
 
-  constructor(private readonly options: QueueOptions) {
-    this.maxBatchChars = options.maxBatchChars ?? 5000
-    this.maxBatchSize = options.maxBatchSize ?? 100
-    this.concurrency = options.concurrency ?? 4
-    this.retries = options.retries ?? 2
-    this.debounce = options.debounce ?? 12
+  constructor(options: QueueOptions) {
+    this.o = options
+    this.c = options.maxBatchChars ?? 5000
+    this.z = options.maxBatchSize ?? 100
+    this.l = options.concurrency ?? 4
+    this.r = options.retries ?? 2
+    this.b = options.debounce ?? 12
   }
 
   get pending(): number {
-    return this.high.length + this.normal.length
+    return this.h.length + this.n.length
   }
 
   get inFlight(): number {
-    return this.active
+    return this.s
   }
 
   get idle(): boolean {
-    return this.active === 0 && this.pending === 0
+    return this.a === 0 && this.pending === 0
   }
 
   /**
@@ -79,116 +90,125 @@ export class TranslationQueue {
    * same promise, so callers never need to de-duplicate themselves.
    */
   request(text: string, priority = false): Promise<string> {
-    const existing = this.inFlightByText.get(text)
+    const existing = this.m.get(text)
     if (existing) return existing
 
-    if (this.destroyed) return Promise.reject(new Error('lingoweave: queue destroyed'))
+    if (this.d) return Promise.reject(new Error('lingoweave: queue destroyed'))
 
     const promise = new Promise<string>((resolve, reject) => {
-      const job: Job = { text, resolve, reject }
-      if (priority) this.high.push(job)
-      else this.normal.push(job)
+      ;(priority ? this.h : this.n).push({ text, resolve, reject })
     })
 
-    this.inFlightByText.set(text, promise)
+    this.m.set(text, promise)
     // Settle the bookkeeping either way, and swallow here so an ignored
-    // rejection upstream never surfaces as an unhandled rejection.
-    void promise.then(
-      () => this.inFlightByText.delete(text),
-      () => this.inFlightByText.delete(text),
-    )
+    // rejection upstream never surfaces as an unhandled rejection. Only clear
+    // the map entry if it still points to this promise (a reset may have
+    // replaced it with a fresh request for a new language).
+    const cleanup = (): void => {
+      if (this.m.get(text) === promise) this.m.delete(text)
+    }
+    void promise.then(cleanup, cleanup)
 
-    this.schedule(priority)
+    this.e(priority)
     return promise
   }
 
   /** Dispatch everything queued and resolve once the queue is empty. */
   async flush(): Promise<void> {
-    if (this.timer !== null) {
-      clearTimeout(this.timer)
-      this.timer = null
-    }
-    this.pump()
-    if (this.idle) return
-    await new Promise<void>((resolve) => this.idleWaiters.push(resolve))
+    this.u()
+    this.p()
+    if (!this.idle) await new Promise<void>((resolve) => this.w.push(resolve))
+  }
+
+  /**
+   * Drop pending work and invalidate in-flight deduplication without shutting
+   * the queue down. Called on language switches so queued strings for the old
+   * language are abandoned and fresh requests never reuse stale promises.
+   */
+  reset(): void {
+    this.k('reset')
   }
 
   destroy(): void {
-    this.destroyed = true
-    if (this.timer !== null) {
-      clearTimeout(this.timer)
-      this.timer = null
-    }
-    const abandoned = [...this.high, ...this.normal]
-    this.high.length = 0
-    this.normal.length = 0
-    const error = new Error('lingoweave: queue destroyed')
-    for (const job of abandoned) job.reject(error)
-    this.releaseIdleWaiters()
+    this.d = true
+    this.k('destroyed')
   }
 
-  private schedule(priority: boolean): void {
+  private k(reason: string): void {
+    this.g++
+    this.a = this.s = 0
+    this.u()
+    this.m.clear()
+    const abandoned = [...this.h, ...this.n]
+    this.h.length = this.n.length = 0
+    const error = new Error(`lingoweave: queue ${reason}`)
+    for (const job of abandoned) job.reject(error)
+    this.v()
+  }
+
+  private u(): void {
+    if (this.t !== null) {
+      clearTimeout(this.t)
+      this.t = null
+    }
+  }
+
+  private e(priority: boolean): void {
     // Priority work should not sit behind the collection window.
     if (priority) {
-      if (this.timer !== null) {
-        clearTimeout(this.timer)
-        this.timer = null
-      }
-      queueMicrotask(() => this.pump())
-      return
+      this.u()
+      queueMicrotask(() => this.p())
+    } else if (this.t === null) {
+      this.t = setTimeout(() => {
+        this.t = null
+        this.p()
+      }, this.b)
     }
-
-    if (this.timer !== null) return
-    this.timer = setTimeout(() => {
-      this.timer = null
-      this.pump()
-    }, this.debounce)
   }
 
-  private pump(): void {
-    if (this.destroyed) return
+  private p(): void {
+    if (this.d) return
 
-    while (this.active < this.concurrency && this.pending > 0) {
-      const batch = this.takeBatch()
+    while (this.a < this.l && this.pending > 0) {
+      const batch = this.q()
       if (batch.length === 0) break
 
-      this.active++
-      void this.run(batch).then(
-        () => this.onBatchSettled(),
-        () => this.onBatchSettled(),
-      )
+      const gen = this.g
+      const count = batch.length
+      this.a++
+      this.s += count
+      const done = (): void => this.f(gen, count)
+      void this.x(batch, gen).then(done, done)
     }
 
-    if (this.idle) this.releaseIdleWaiters()
+    if (this.idle) this.v()
   }
 
-  private onBatchSettled(): void {
-    this.active--
-    if (this.destroyed) return
-    if (this.pending > 0) this.pump()
-    else if (this.idle) this.releaseIdleWaiters()
+  private f(gen: number, count: number): void {
+    if (gen !== this.g) return
+    this.a--
+    this.s -= count
+    if (this.d) return
+    if (this.pending > 0) this.p()
+    else if (this.idle) this.v()
   }
 
-  private releaseIdleWaiters(): void {
-    const waiters = this.idleWaiters.splice(0)
-    for (const resolve of waiters) resolve()
+  private v(): void {
+    for (const resolve of this.w.splice(0)) resolve()
   }
 
   /** Drain priority work first, then top the batch up with normal work. */
-  private takeBatch(): Job[] {
+  private q(): Job[] {
     const batch: Job[] = []
     let chars = 0
 
-    for (const source of [this.high, this.normal]) {
+    for (const source of [this.h, this.n]) {
       while (source.length > 0) {
-        const next = source[0] as Job
-        const wouldExceed =
-          batch.length >= this.maxBatchSize ||
-          (batch.length > 0 && chars + next.text.length > this.maxBatchChars)
-        if (wouldExceed) return batch
-
-        source.shift()
-        batch.push(next)
+        const next = source[0]!
+        if (batch.length >= this.z || (batch.length > 0 && chars + next.text.length > this.c)) {
+          return batch
+        }
+        batch.push(source.shift()!)
         chars += next.text.length
       }
     }
@@ -196,48 +216,48 @@ export class TranslationQueue {
     return batch
   }
 
-  private async run(batch: Job[]): Promise<void> {
+  private async x(batch: Job[], gen: number): Promise<void> {
     const texts = batch.map((job) => job.text)
+    const batchChars = texts.reduce((sum, text) => sum + text.length, 0)
     let lastError: Error | null = null
 
-    for (let attempt = 0; attempt <= this.retries; attempt++) {
-      if (attempt > 0) await sleep(backoffDelay(attempt))
-      if (this.destroyed) break
+    for (let attempt = 0; attempt <= this.r; attempt++) {
+      if (attempt > 0) {
+        // Exponential backoff with jitter, so retries from many tabs don't align.
+        const base = Math.min(250 * 2 ** (attempt - 1), 4000)
+        await new Promise((r) => setTimeout(r, base * (1 + Math.random() * 0.3)))
+      }
+      if (this.d || gen !== this.g) break
 
+      let results: string[]
       try {
         this.requests++
-        this.chars += texts.reduce((sum, text) => sum + text.length, 0)
-
-        const results = await this.options.translate(texts)
+        results = await this.o.translate(texts)
 
         if (results.length !== texts.length) {
           throw new Error(
             `lingoweave: provider returned ${results.length} results for ${texts.length} inputs`,
           )
         }
-
-        batch.forEach((job, index) => job.resolve(results[index] as string))
-        return
       } catch (error) {
         lastError = error instanceof Error ? error : new Error(String(error))
+        continue
       }
+
+      this.chars += batchChars
+      this.o.onBatchSuccess?.(batchChars)
+      batch.forEach((job, index) => job.resolve(results[index]!))
+      return
     }
 
-    const error = lastError ?? new Error('lingoweave: translation failed')
-    this.errors++
-    this.options.onError?.(error, texts)
+    const aborted = this.d || gen !== this.g
+    const error = aborted
+      ? new Error('lingoweave: queue reset')
+      : (lastError ?? new Error('lingoweave: translation failed'))
+    if (!aborted) {
+      this.errors++
+      this.o.onError?.(error, texts)
+    }
     for (const job of batch) job.reject(error)
   }
 }
-
-/** Exponential backoff with jitter, so retries from many tabs don't align. */
-function backoffDelay(attempt: number): number {
-  const base = Math.min(250 * 2 ** (attempt - 1), 4000)
-  return base + Math.random() * base * 0.3
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms))
-}
-
-export { noop }

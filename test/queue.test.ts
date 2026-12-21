@@ -245,4 +245,154 @@ describe('TranslationQueue', () => {
     await expect(result).rejects.toThrow('destroyed')
     expect(translate).not.toHaveBeenCalled()
   })
+
+  it('drops pending work on reset and accepts fresh requests afterwards', async () => {
+    const { translate } = recorder()
+    const queue = new TranslationQueue({ translate })
+
+    const first = queue.request('Hello')
+    queue.reset()
+    await expect(first).rejects.toThrow('reset')
+
+    const second = queue.request('Hello')
+    await queue.flush()
+    await expect(second).resolves.toBe('HELLO')
+  })
+
+  it('reports inFlight as the number of strings rather than batches', async () => {
+    const resolvers: Array<() => void> = []
+    const translate = vi.fn(
+      (texts: string[]) =>
+        new Promise<string[]>((resolve) => {
+          resolvers.push(() => resolve(texts.map((t) => t.toUpperCase())))
+        }),
+    )
+    const queue = new TranslationQueue({ translate, concurrency: 2, maxBatchSize: 2 })
+
+    const promises = ['a', 'b', 'c', 'd', 'e'].map((t) => queue.request(t))
+    expect(queue.pending).toBe(5)
+    expect(queue.inFlight).toBe(0)
+
+    const flushing = queue.flush()
+    // Two batches of 2 strings in flight (4 strings), 1 string still pending.
+    expect(queue.inFlight).toBe(4)
+    expect(queue.pending).toBe(1)
+    expect(queue.idle).toBe(false)
+
+    resolvers.shift()?.()
+    await new Promise((r) => setTimeout(r, 0))
+    // One batch of 2 finished and the final 1-string batch started -> 3 in flight.
+    expect(queue.inFlight).toBe(3)
+    expect(queue.pending).toBe(0)
+
+    while (resolvers.length > 0) resolvers.shift()?.()
+    await flushing
+    await Promise.all(promises)
+
+    expect(queue.inFlight).toBe(0)
+    expect(queue.pending).toBe(0)
+    expect(queue.idle).toBe(true)
+  })
+
+  it('resets inFlight cleanly when reset or destroy interrupts active batches', async () => {
+    let release!: (values: string[]) => void
+    const translate = vi.fn(
+      () =>
+        new Promise<string[]>((resolve) => {
+          release = resolve
+        }),
+    )
+    const queue = new TranslationQueue({ translate, maxBatchSize: 10 })
+
+    const first = [queue.request('one'), queue.request('two'), queue.request('three')]
+    const flushing = queue.flush()
+    expect(queue.inFlight).toBe(3)
+
+    queue.reset()
+    expect(queue.inFlight).toBe(0)
+    await flushing
+
+    // Settling the stale batch from the old generation must not corrupt inFlight.
+    release(['ONE', 'TWO', 'THREE'])
+    await Promise.allSettled(first)
+    await new Promise((r) => setTimeout(r, 0))
+    expect(queue.inFlight).toBe(0)
+
+    // Same check for destroy().
+    const second = [queue.request('four'), queue.request('five')]
+    void queue.flush()
+    expect(queue.inFlight).toBe(2)
+    queue.destroy()
+    expect(queue.inFlight).toBe(0)
+    release(['FOUR', 'FIVE'])
+    await Promise.allSettled(second)
+    await new Promise((r) => setTimeout(r, 0))
+    expect(queue.inFlight).toBe(0)
+  })
+
+  it('counts chars once and calls onBatchSuccess only when a retried batch succeeds', async () => {
+    let attempts = 0
+    const translate = vi.fn(async (texts: string[]) => {
+      attempts++
+      if (attempts === 1) throw new Error('429 Too Many Requests')
+      return texts.map((t) => t.toUpperCase())
+    })
+    const onBatchSuccess = vi.fn()
+    const queue = new TranslationQueue({ translate, retries: 2, onBatchSuccess })
+
+    const all = Promise.all([queue.request('Hello'), queue.request('World')])
+    await queue.flush()
+    await expect(all).resolves.toEqual(['HELLO', 'WORLD'])
+
+    expect(queue.requests).toBe(2)
+    expect(queue.chars).toBe(10)
+    expect(onBatchSuccess).toHaveBeenCalledTimes(1)
+    expect(onBatchSuccess).toHaveBeenCalledWith(10)
+  })
+
+  it('does not count chars or call onBatchSuccess when all retries fail', async () => {
+    const translate = vi.fn(async () => {
+      throw new Error('provider down')
+    })
+    const onBatchSuccess = vi.fn()
+    const queue = new TranslationQueue({ translate, retries: 1, onBatchSuccess })
+
+    const result = queue.request('Hello')
+    await queue.flush()
+    await expect(result).rejects.toThrow('provider down')
+
+    expect(queue.requests).toBe(2)
+    expect(queue.chars).toBe(0)
+    expect(queue.errors).toBe(1)
+    expect(onBatchSuccess).not.toHaveBeenCalled()
+  })
+
+  it('fires onBatchSuccess per batch for accurate per-provider cost accounting', async () => {
+    let batchIndex = 0
+    let activeCostPerMillion = 0
+    let estimatedCost = 0
+
+    const translate = vi.fn(async (texts: string[]) => {
+      batchIndex++
+      // First batch runs on free provider, second falls back to paid ($20 / 1M chars).
+      activeCostPerMillion = batchIndex === 1 ? 0 : 20
+      return texts.map((t) => t.toUpperCase())
+    })
+
+    const queue = new TranslationQueue({
+      translate,
+      maxBatchSize: 1,
+      concurrency: 1,
+      onBatchSuccess: (chars) => {
+        estimatedCost += (chars / 1_000_000) * activeCostPerMillion
+      },
+    })
+
+    const all = Promise.all([queue.request('a'.repeat(1000)), queue.request('b'.repeat(500))])
+    await queue.flush()
+    await all
+
+    expect(queue.chars).toBe(1500)
+    expect(estimatedCost).toBeCloseTo((500 / 1_000_000) * 20)
+  })
 })

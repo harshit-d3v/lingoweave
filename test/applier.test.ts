@@ -323,4 +323,153 @@ describe('Applier, restore', () => {
     applier.restore()
     expect(node.nodeValue).toBe('Hello')
   })
+
+  it('invalidates the parent block state when forgetting a member text node', () => {
+    const { blocks } = unitsFor('<p>Only <b>signed-in</b> users can post.</p>')
+    const paragraph = document.querySelector('p') as HTMLElement
+    const boldText = (document.querySelector('b') as HTMLElement).firstChild as Text
+    const firstText = paragraph.firstChild as Text
+    const unit = blocks[0] as BlockUnit
+    const applier = new Applier()
+
+    const texts = redistribute(unit, 'Solo los usuarios <0>registrados</0> pueden publicar.')
+    applier.applyBlock(unit, texts as Map<Text, string>)
+    expect(applier.blockStateOf(paragraph)).toBe(unit)
+
+    applier.forget(boldText)
+
+    expect(applier.textStateOf(boldText)).toBeUndefined()
+    expect(applier.blockStateOf(paragraph)).toBeUndefined()
+    // Sibling text states remain tracked so restore() still recovers them.
+    expect(applier.textStateOf(firstText)).toBeDefined()
+  })
+})
+
+describe('Applier, restoreSubtree', () => {
+  beforeEach(() => {
+    document.body.innerHTML = ''
+  })
+
+  it('restores text, attributes, and blocks inside root without touching siblings', () => {
+    const { text, blocks, attributes } = unitsFor(
+      '<section id="a"><p>\n  Hello\n</p><input placeholder="Search"><div>Only <b>signed-in</b> users</div></section>' +
+        '<section id="b"><p>Outside</p><input placeholder="Keep"></section>',
+    )
+    const sectionA = document.getElementById('a') as HTMLElement
+    const sectionB = document.getElementById('b') as HTMLElement
+    const blockEl = sectionA.querySelector('div') as HTMLElement
+    const originalBlockHtml = blockEl.innerHTML
+    const applier = new Applier()
+
+    for (const u of text) applier.applyText(u, `[${u.source}]`)
+    for (const u of attributes) applier.applyAttribute(u, `[${u.source}]`)
+    const blockUnit = blocks[0] as BlockUnit
+    applier.applyBlock(
+      blockUnit,
+      redistribute(blockUnit, 'Solo <0>registrados</0> usuarios') as Map<Text, string>,
+    )
+
+    applier.restoreSubtree(sectionA)
+
+    // Subtree A is fully restored and its state dropped.
+    const pA = sectionA.querySelector('p') as HTMLElement
+    const inputA = sectionA.querySelector('input') as HTMLInputElement
+    expect(pA.firstChild?.nodeValue).toBe('\n  Hello\n')
+    expect(inputA.getAttribute('placeholder')).toBe('Search')
+    expect(blockEl.innerHTML).toBe(originalBlockHtml)
+    expect(applier.textStateOf(pA.firstChild as Text)).toBeUndefined()
+    expect(applier.attributeStateOf(inputA, 'placeholder')).toBeUndefined()
+    expect(applier.blockStateOf(blockEl)).toBeUndefined()
+
+    // Subtree B stays translated and tracked.
+    const pB = sectionB.querySelector('p') as HTMLElement
+    const inputB = sectionB.querySelector('input') as HTMLInputElement
+    expect(pB.firstChild?.nodeValue).toBe('[Outside]')
+    expect(inputB.getAttribute('placeholder')).toBe('[Keep]')
+    expect(applier.textStateOf(pB.firstChild as Text)?.source).toBe('Outside')
+    expect(applier.attributeStateOf(inputB, 'placeholder')?.source).toBe('Keep')
+  })
+
+  it('allows translating, restoring a subtree, and re-translating it cleanly', () => {
+    const { text } = unitsFor('<div id="sub"><p>Hello</p></div>')
+    const sub = document.getElementById('sub') as HTMLElement
+    const node = (sub.querySelector('p') as HTMLElement).firstChild as Text
+    const applier = new Applier()
+
+    applier.applyText(text[0] as TextUnit, 'Hola')
+    expect(node.nodeValue).toBe('Hola')
+
+    applier.restoreSubtree(sub)
+    expect(node.nodeValue).toBe('Hello')
+
+    const rescan = scan(sub, new TranslationFilter()).units.filter(
+      (u): u is TextUnit => u.kind === 'text',
+    )
+    applier.applyText(rescan[0] as TextUnit, 'Bonjour')
+    expect(node.nodeValue).toBe('Bonjour')
+
+    applier.restoreSubtree(sub)
+    expect(node.nodeValue).toBe('Hello')
+  })
+
+  it('restores a single text node root and invalidates its parent block state', () => {
+    const { blocks } = unitsFor('<p>Only <b>signed-in</b> users</p>')
+    const paragraph = document.querySelector('p') as HTMLElement
+    const boldText = (document.querySelector('b') as HTMLElement).firstChild as Text
+    const unit = blocks[0] as BlockUnit
+    const applier = new Applier()
+
+    applier.applyBlock(
+      unit,
+      redistribute(unit, 'Solo usuarios <0>registrados</0>') as Map<Text, string>,
+    )
+
+    applier.restoreSubtree(boldText)
+
+    expect(boldText.nodeValue).toBe('signed-in')
+    expect(applier.textStateOf(boldText)).toBeUndefined()
+    expect(applier.blockStateOf(paragraph)).toBeUndefined()
+  })
+
+  it('does not overwrite in-place app mutations while still clearing stale state', () => {
+    const { text, attributes } = unitsFor('<div id="box"><p>Hello</p><input placeholder="Search"></div>')
+    const box = document.getElementById('box') as HTMLElement
+    const textNode = (box.querySelector('p') as HTMLElement).firstChild as Text
+    const input = box.querySelector('input') as HTMLInputElement
+    const applier = new Applier()
+
+    applier.applyText(text[0] as TextUnit, 'Hola')
+    applier.applyAttribute(attributes[0] as AttributeUnit, 'Buscar')
+
+    // App synchronously replaces content before calling retranslate(box).
+    textNode.nodeValue = 'Goodbye'
+    input.setAttribute('placeholder', 'Filter')
+
+    applier.restoreSubtree(box)
+
+    expect(textNode.nodeValue).toBe('Goodbye')
+    expect(input.getAttribute('placeholder')).toBe('Filter')
+    expect(applier.textStateOf(textNode)).toBeUndefined()
+    expect(applier.attributeStateOf(input, 'placeholder')).toBeUndefined()
+  })
+
+  it('restores translated nodes inside Shadow DOM when restoring the host', () => {
+    document.body.innerHTML = '<div id="outer"><p>Light</p></div><my-card></my-card>'
+    const host = document.querySelector('my-card') as HTMLElement
+    const shadow = host.attachShadow({ mode: 'open' })
+    shadow.innerHTML = '<p>Shadow text</p>'
+
+    const applier = new Applier()
+    const lightUnits = scan(document.getElementById('outer') as HTMLElement, new TranslationFilter())
+      .units
+    const shadowUnits = scan(shadow, new TranslationFilter()).units
+
+    applier.applyText(lightUnits[0] as TextUnit, 'Luz')
+    applier.applyText(shadowUnits[0] as TextUnit, 'Texto sombra')
+
+    applier.restoreSubtree(host)
+
+    expect(shadow.textContent).toBe('Shadow text')
+    expect(document.getElementById('outer')?.textContent).toBe('Luz')
+  })
 })

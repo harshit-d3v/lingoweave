@@ -10,18 +10,8 @@ import { chromeBuiltIn, hasChromeBuiltIn } from './chrome-builtin.js'
  * depending on an endpoint that will rate-limit it.
  */
 export function isDevHost(hostname = globalThis.location?.hostname ?? ''): boolean {
-  return (
-    hostname === 'localhost' ||
-    hostname === '127.0.0.1' ||
-    hostname === '[::1]' ||
-    hostname === '0.0.0.0' ||
-    hostname === '' ||
-    hostname.endsWith('.local') ||
-    hostname.endsWith('.localhost') ||
-    hostname.endsWith('.test') ||
-    /^192\.168\./.test(hostname) ||
-    /^10\./.test(hostname) ||
-    /^172\.(1[6-9]|2\d|3[01])\./.test(hostname)
+  return /^(|localhost|127\.0\.0\.1|\[::1]|0\.0\.0\.0)$|^(192\.168|10|172\.(1[6-9]|2\d|3[01]))\.|\.(local|localhost|test)$/.test(
+    hostname,
   )
 }
 
@@ -30,6 +20,8 @@ export interface FreeDevOptions {
   endpoint?: string
   /** Allow this in production too. Not recommended, see the warning below. */
   allowInProduction?: boolean
+  /** Request timeout in milliseconds. Default `15000`. Set `0` to disable. */
+  timeout?: number
   onWarning?: (message: string) => void
 }
 
@@ -50,6 +42,8 @@ export interface FreeDevOptions {
  */
 export function freeDev(options: FreeDevOptions = {}): Provider {
   const endpoint = options.endpoint ?? 'https://translate.googleapis.com/translate_a/single'
+  const relative = !/^([a-z][a-z\d+\-.]*:|\/\/)/i.test(endpoint)
+  const timeout = options.timeout ?? 15_000
   let warned = false
 
   return {
@@ -65,9 +59,7 @@ export function freeDev(options: FreeDevOptions = {}): Provider {
       if (!warned) {
         warned = true
         options.onWarning?.(
-          'lingoweave: the keyless dev endpoint is disabled outside localhost, so ' +
-            'this page will stay in its source language. Configure a provider for ' +
-            'production, see https://www.npmjs.com/package/lingoweave#providers',
+          'lingoweave: freeDev is localhost-only; configure a provider for production',
         )
       }
       return false
@@ -77,21 +69,43 @@ export function freeDev(options: FreeDevOptions = {}): Provider {
       const out: string[] = []
 
       for (const text of texts) {
-        const url = new URL(endpoint)
-        url.searchParams.set('client', 'gtx')
-        url.searchParams.set('sl', from === 'auto' ? 'auto' : from)
-        url.searchParams.set('tl', to)
-        url.searchParams.set('dt', 't')
-        url.searchParams.set('q', text)
+        const href = globalThis.location?.href
+        const url = new URL(
+          endpoint,
+          href && /^https?:/i.test(href) ? href : 'http://localhost',
+        )
+        const p = url.searchParams
+        p.set('client', 'gtx')
+        p.set('sl', from)
+        p.set('tl', to)
+        p.set('dt', 't')
+        p.set('q', text)
 
-        const response = await fetch(url.toString())
-        if (!response.ok) {
-          throw new Error(`lingoweave: dev endpoint returned ${response.status}`)
+        const controller = timeout > 0 ? new AbortController() : null
+        const timer = controller
+          ? setTimeout(() => controller.abort(new Error('lingoweave: timed out')), timeout)
+          : undefined
+
+        try {
+          const response = await fetch(
+            relative ? url.href.slice(url.origin.length) : url.href,
+            { signal: controller?.signal },
+          )
+          if (!response.ok) throw new Error(`lingoweave: dev endpoint ${response.status}`)
+
+          // Shape: [[[translated, original, ...], ...], ...]
+          const payload = (await response.json()) as unknown
+          let joined = ''
+          if (Array.isArray(payload) && Array.isArray(payload[0])) {
+            for (const segment of payload[0]) {
+              if (Array.isArray(segment) && typeof segment[0] === 'string') joined += segment[0]
+            }
+          }
+          if (!joined) throw new Error('lingoweave: unexpected dev endpoint response')
+          out.push(joined)
+        } finally {
+          clearTimeout(timer)
         }
-
-        // Shape: [[[translated, original, ...], ...], ...]
-        const payload = (await response.json()) as unknown
-        out.push(joinSegments(payload) ?? text)
       }
 
       return out
@@ -99,37 +113,38 @@ export function freeDev(options: FreeDevOptions = {}): Provider {
   }
 }
 
-function joinSegments(payload: unknown): string | null {
-  if (!Array.isArray(payload)) return null
-  const segments = payload[0]
-  if (!Array.isArray(segments)) return null
-
-  let joined = ''
-  for (const segment of segments) {
-    if (Array.isArray(segment) && typeof segment[0] === 'string') joined += segment[0]
-  }
-  return joined.length > 0 ? joined : null
+export interface ChainOptions {
+  /** Consecutive failures before skipping a provider for the session. Default `3`. */
+  maxConsecutiveFailures?: number
+  onWarning?: (message: string) => void
+  onFallback?: (providerId: string, to: string, error: Error) => void
 }
 
-export interface ChainOptions {
-  onWarning?: (message: string) => void
-  onFallback?: (from: string, to: string, error: Error) => void
+/** A composite provider that tracks which child most recently served or failed a call. */
+export interface ChainProvider extends Provider {
+  readonly lastProviderId: string
 }
 
 /**
  * Try each provider in order until one answers.
  *
  * Availability is resolved once per language pair and remembered, so the probe
- * cost, which for the on-device translator can mean a model download check , 
+ * cost, which for the on-device translator can mean a model download check,
  * is paid once rather than per batch.
  *
- * A provider that throws mid-session is skipped for the rest of the session.
- * Being handed a 429 or an expired key means the next batch will fail the same
- * way, and retrying it ahead of a working provider would just stall the page.
+ * A provider that fails repeatedly is skipped for the rest of the session so
+ * a dead backend cannot stall the page, while a single transient error (such
+ * as a 429 burst) still gets retried by the queue rather than permanently
+ * locking out the only provider.
  */
-export function chain(providers: Provider[], options: ChainOptions = {}): Provider {
+export function chain(providers: Provider[], options: ChainOptions = {}): ChainProvider {
   const resolved = new Map<string, Promise<Provider[]>>()
-  const broken = new Set<string>()
+  const failures = new WeakMap<Provider, number>()
+  const broken = new WeakSet<Provider>()
+  const warnedPairs = new Set<string>()
+  const maxFailures = Math.max(1, options.maxConsecutiveFailures ?? 3)
+  let activeProvider: Provider | null = null
+  let lastId = 'chain'
 
   const usableFor = (from: LanguageCode, to: LanguageCode): Promise<Provider[]> => {
     const key = `${from}->${to}`
@@ -151,47 +166,109 @@ export function chain(providers: Provider[], options: ChainOptions = {}): Provid
     return existing
   }
 
+  const limit = (k: 'maxBatchSize' | 'maxBatchChars', fallback: number): number =>
+    providers.length ? Math.max(...providers.map((p) => p[k] ?? fallback)) : fallback
+
   return {
     id: 'chain',
-    maxBatchSize: Math.min(...providers.map((p) => p.maxBatchSize ?? 100)),
-    maxBatchChars: Math.min(...providers.map((p) => p.maxBatchChars ?? 5000)),
+    maxBatchSize: limit('maxBatchSize', 100),
+    maxBatchChars: limit('maxBatchChars', 5000),
+
+    get lastProviderId() {
+      return lastId
+    },
 
     get costPerMillionChars() {
-      return providers.find((p) => !broken.has(p.id))?.costPerMillionChars ?? 0
+      const p =
+        activeProvider && !broken.has(activeProvider)
+          ? activeProvider
+          : providers.find((x) => !broken.has(x))
+      return p?.costPerMillionChars ?? 0
     },
 
     async available(from, to) {
-      const usable = await usableFor(from, to)
-      return usable.some((provider) => !broken.has(provider.id))
+      return (await usableFor(from, to)).some((p) => !broken.has(p))
     },
 
     async translate(texts, from, to) {
-      const usable = await usableFor(from, to)
-      const candidates = usable.filter((provider) => !broken.has(provider.id))
+      const candidates = (await usableFor(from, to)).filter((p) => !broken.has(p))
 
-      if (candidates.length === 0) {
-        options.onWarning?.(
-          `lingoweave: no translation provider available for ${from} → ${to}. ` +
-            'The page stays in its source language.',
-        )
-        throw new Error(`lingoweave: no provider available for ${from} → ${to}`)
+      if (!candidates.length) {
+        lastId = 'chain'
+        const msg = `lingoweave: no provider available for ${from} → ${to}`
+        if (!warnedPairs.has(msg)) {
+          warnedPairs.add(msg)
+          options.onWarning?.(msg)
+        }
+        throw new Error(msg)
       }
 
-      let lastError: Error | null = null
+      let lastError: Error | undefined
 
       for (const provider of candidates) {
         try {
-          return await provider.translate(texts, from, to)
+          const result = await translateInChunks(provider, texts, from, to)
+          failures.set(provider, 0)
+          activeProvider = provider
+          lastId = provider.id
+          return result
         } catch (error) {
           lastError = error instanceof Error ? error : new Error(String(error))
-          broken.add(provider.id)
+          lastId = provider.id
+          const count = (failures.get(provider) ?? 0) + 1
+          failures.set(provider, count)
+          if (candidates.length > 1 && count >= maxFailures) broken.add(provider)
           options.onFallback?.(provider.id, to, lastError)
         }
       }
 
-      throw lastError ?? new Error('lingoweave: every provider failed')
+      throw lastError
+    },
+
+    async destroy() {
+      resolved.clear()
+      activeProvider = null
+      await Promise.all(
+        providers.map(async (provider) => {
+          try {
+            await provider.destroy?.()
+          } catch {
+            // Ignore child teardown failures.
+          }
+        }),
+      )
     },
   }
+}
+
+/**
+ * Split a batch if the chosen provider has tighter limits than the chain's
+ * outer batch size (e.g. `chromeBuiltIn` paired with `proxy` or `deepl`).
+ */
+async function translateInChunks(
+  provider: Provider,
+  texts: string[],
+  from: LanguageCode,
+  to: LanguageCode,
+): Promise<string[]> {
+  const maxSize = provider.maxBatchSize ?? 100
+  const maxChars = provider.maxBatchChars ?? 5000
+  const out: string[] = []
+  let chunk: string[] = []
+  let chars = 0
+
+  for (const text of texts) {
+    if (chunk.length >= maxSize || (chunk.length && chars + text.length > maxChars)) {
+      out.push(...(await provider.translate(chunk, from, to)))
+      chunk = []
+      chars = 0
+    }
+    chunk.push(text)
+    chars += text.length
+  }
+
+  if (chunk.length) out.push(...(await provider.translate(chunk, from, to)))
+  return out
 }
 
 /**
@@ -202,9 +279,7 @@ export function chain(providers: Provider[], options: ChainOptions = {}): Provid
  * nothing configured this chain has no members, warns once, and leaves the page
  * alone, which is the honest outcome, not a silent failure.
  */
-export function defaultChain(options: ChainOptions = {}): Provider {
-  const providers: Provider[] = []
-  if (hasChromeBuiltIn()) providers.push(chromeBuiltIn())
-  providers.push(freeDev({ onWarning: options.onWarning }))
-  return chain(providers, options)
+export function defaultChain(options: ChainOptions = {}): ChainProvider {
+  const dev = freeDev({ onWarning: options.onWarning })
+  return chain(hasChromeBuiltIn() ? [chromeBuiltIn(), dev] : [dev], options)
 }

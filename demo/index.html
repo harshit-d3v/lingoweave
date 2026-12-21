@@ -6,6 +6,8 @@
 <title>lingoweave demo</title>
 <meta name="description" content="Every hard case for a website translator on one page">
 <meta property="og:title" content="lingoweave demo">
+<!-- Load preload before custom elements register so closed shadow roots are captured. -->
+<script src="./preload.global.js"></script>
 <style>
   :root { color-scheme: light dark; --line: color-mix(in oklab, currentColor 15%, transparent); }
   body { font: 15px/1.6 system-ui, sans-serif; margin: 0; padding: 1rem 1rem 3rem; max-width: 60rem; margin-inline: auto; }
@@ -18,6 +20,8 @@
   button, select { font: inherit; padding: .4rem .7rem; border-radius: 6px; border: 1px solid var(--line); background: transparent; color: inherit; cursor: pointer; }
   #provider { font: 12px ui-monospace, monospace; opacity: .7; padding: .2rem .5rem; border: 1px solid var(--line); border-radius: 999px; }
   #stats { font: 12px ui-monospace, monospace; opacity: .7; margin-left: auto; }
+  #export-output { max-height: 14rem; overflow: auto; font-size: 12px; margin: 0 0 1rem; padding: .75rem 1rem; border: 1px solid var(--line); border-radius: 8px; }
+  #demo-iframe { width: 100%; height: 4.5rem; border: 1px solid var(--line); border-radius: 6px; background: transparent; }
   ul.menu { list-style: none; padding-left: 1rem; margin: .5rem 0; }
   .hidden { display: none; }
   dialog { border: 1px solid var(--line); border-radius: 8px; padding: 1.25rem; background: Canvas; color: inherit; }
@@ -39,14 +43,18 @@
   <lingo-switcher languages="en,es,fr,de,ja,ko,ar"></lingo-switcher>
   <span id="provider">provider: none yet</span>
   <button id="add">Inject content</button>
+  <button id="export">Export JSON</button>
   <span id="stats">source language</span>
 </div>
+<pre id="export-output" class="hidden" translate="no"></pre>
 
 <fieldset>
   <legend>Plain text and sentences</legend>
   <p>Welcome to the store.</p>
   <p>Only <b>signed-in</b> users can post a review.</p>
   <p>See the <a href="#" title="Read the documentation">documentation</a> or the <em>examples</em> to get started.</p>
+  <p id="glossary-sentence">Powered by LingoWeave Cloud for instant global reach.</p>
+  <p id="inline-code">Run <code>npm install lingoweave</code> to start.</p>
 </fieldset>
 
 <fieldset>
@@ -82,8 +90,18 @@
 </fieldset>
 
 <fieldset>
-  <legend>Shadow DOM</legend>
+  <legend>Shadow DOM (open &amp; closed)</legend>
   <my-card></my-card>
+  <my-closed-card></my-closed-card>
+</fieldset>
+
+<fieldset>
+  <legend>Same-origin iframe</legend>
+  <iframe
+    id="demo-iframe"
+    title="Embedded announcement"
+    srcdoc="<!doctype html><html lang='en'><body style='font:14px/1.5 system-ui,sans-serif;margin:.5rem;color:CanvasText'><p>This paragraph lives inside a same-origin iframe.</p></body></html>"
+  ></iframe>
 </fieldset>
 
 <fieldset>
@@ -103,7 +121,6 @@
 
 <fieldset>
   <legend>Deliberately left alone</legend>
-  <p><code>npm install lingoweave</code></p>
   <pre>const x = "not translated"</pre>
   <p translate="no">Acme Corporation</p>
   <p class="notranslate">Brand slogan stays put</p>
@@ -111,7 +128,7 @@
   <p>Symbols and numbers: • → 123, $ 19:45</p>
 </fieldset>
 
-<p class="note" translate="no">Providers on this page: Chrome's built-in on-device translator when the browser has it (Chrome 138+ desktop), otherwise the free keyless MyMemory API, which allows about 5000 characters a day per IP. Add <code>?provider=fake</code> to the URL for a deterministic offline provider that wraps each string in markers.</p>
+<p class="note" translate="no">Providers on this page: Chrome's built-in on-device translator when the browser has it (Chrome 138+ desktop), otherwise the free keyless MyMemory API, which allows about 5000 characters a day per IP. Add <code>?provider=fake</code> to the URL for a deterministic offline provider that wraps each string in markers, or <code>?lang=es</code> to open directly in a target language.</p>
 
 <script>
   // Offline stand-in provider. It marks each string per language instead of
@@ -121,20 +138,28 @@
     ja: {
       'Welcome to the store.': 'ストアへようこそ。',
       'Only <0>signed-in</0> users can post a review.': '<0>ログイン済み</0>のユーザーのみレビューを投稿できます。',
+      'Powered by <0/> for instant global reach.': '<0/>で世界中のユーザーへ即座に届けます。',
+      'Run <0/> to start.': '<0/>を実行して開始してください。',
       Products: '製品', Laptops: 'ノートパソコン', Phones: 'スマートフォン', Accessories: 'アクセサリー',
       'Cases and covers': 'ケースとカバー', Chargers: '充電器', 'Search products': '商品を検索',
       'Write a review': 'レビューを書く', Europe: 'ヨーロッパ', Spain: 'スペイン', France: 'フランス',
       'Close this dialog': 'このダイアログを閉じる', 'Send message': 'メッセージを送信',
       'This text lives inside an open shadow root.': 'このテキストはオープンなシャドウルート内にあります。',
+      'This text lives inside a closed shadow root.': 'このテキストはクローズドなシャドウルート内にあります。',
+      'This paragraph lives inside a same-origin iframe.': 'この段落は同一オリジンのiframe内にあります。',
       'Dismiss the card': 'カードを閉じる', 'Sales chart': '売上グラフ', 'Revenue this quarter': '今四半期の売上',
       'Confirm your order': 'ご注文の確認', 'Open dialog': 'ダイアログを開く',
     },
     ko: {
       'Welcome to the store.': '스토어에 오신 것을 환영합니다.',
       'Only <0>signed-in</0> users can post a review.': '<0>로그인한</0> 사용자만 리뷰를 작성할 수 있습니다.',
+      'Powered by <0/> for instant global reach.': '<0/>로 전 세계에 즉시 도달하세요.',
+      'Run <0/> to start.': '<0/>를 실행하여 시작하세요.',
       Products: '제품', Laptops: '노트북', Phones: '휴대폰', 'Search products': '제품 검색',
       Europe: '유럽', Spain: '스페인', 'Close this dialog': '이 대화 상자 닫기',
       'This text lives inside an open shadow root.': '이 텍스트는 열린 섀도우 루트 안에 있습니다.',
+      'This text lives inside a closed shadow root.': '이 텍스트는 닫힌 섀도우 루트 안에 있습니다.',
+      'This paragraph lives inside a same-origin iframe.': '이 단락은 동일 출처 iframe 안에 있습니다.',
       'Revenue this quarter': '이번 분기 매출', 'Confirm your order': '주문 확인',
     },
   }
@@ -145,7 +170,7 @@
     return texts.map((t) => `${mark}${t}${mark}`)
   }
 
-  // Shadow DOM component, defined before weave() runs.
+  // Open Shadow DOM component, defined before weave() runs.
   customElements.define('my-card', class extends HTMLElement {
     connectedCallback() {
       const root = this.attachShadow({ mode: 'open' })
@@ -153,6 +178,16 @@
         <style>p{margin:.25rem 0}</style>
         <p>This text lives inside an open shadow root.</p>
         <button aria-label="Dismiss the card">Dismiss</button>`
+    }
+  })
+
+  // Closed Shadow DOM component, captured by preload.global.js before weave() runs.
+  customElements.define('my-closed-card', class extends HTMLElement {
+    connectedCallback() {
+      const root = this.attachShadow({ mode: 'closed' })
+      root.innerHTML = `
+        <style>p{margin:.25rem 0}</style>
+        <p>This text lives inside a closed shadow root.</p>`
     }
   })
 
@@ -175,46 +210,140 @@
   const { custom, chromeBuiltIn } = providers
 
   const mymemory = custom(async ([text], from, to) => {
-    const url = `https://api.mymemory.translated.net/get?q=${encodeURIComponent(text)}&langpair=${from}|${to}`
-    const data = await (await fetch(url)).json()
-    if (data.responseStatus !== 200) throw new Error(`MyMemory: ${data.responseDetails}`)
-    return [data.responseData.translatedText]
+    const url = `https://api.mymemory.translated.net/get?q=${encodeURIComponent(text)}&langpair=${encodeURIComponent(from)}|${encodeURIComponent(to)}`
+    const response = await fetch(url)
+    if (!response.ok) throw new Error(`MyMemory HTTP ${response.status}`)
+    const data = await response.json()
+    const translated = data?.responseData?.translatedText
+    if (data?.responseStatus !== 200 || typeof translated !== 'string') {
+      throw new Error(`MyMemory: ${data?.responseDetails ?? 'unexpected response'}`)
+    }
+    return [translated]
   }, { id: 'mymemory', maxBatchSize: 1 })
 
   const fake = custom(fakeTranslate, { id: 'fake' })
-  const useFake = new URLSearchParams(location.search).get('provider') === 'fake'
+  const params = new URLSearchParams(location.search)
+  const useFake = params.get('provider') === 'fake'
   const chain = useFake ? [fake] : [chromeBuiltIn(), mymemory]
 
   const badge = document.getElementById('provider')
   const stats = document.getElementById('stats')
+  const exportBtn = document.getElementById('export')
+  const exportOutput = document.getElementById('export-output')
   const switcher = document.querySelector('lingo-switcher')
   let weaver = null
+  let initPromise = null
+  let pendingLang = null
 
   const render = (s) => {
+    if (weaver && weaver.language === weaver.sourceLanguage) {
+      stats.textContent = 'source language'
+      return
+    }
     stats.textContent = `${s.translated}/${s.discovered} units · ${s.chars} chars sent · ${s.charsSaved} saved · cache ${Math.round(s.cacheHitRate * 100)}%`
   }
 
+  async function updateProviderBadge(to) {
+    if (useFake) {
+      badge.textContent = 'provider: fake'
+      return
+    }
+    if (to === 'en') {
+      badge.textContent = 'provider: none (source)'
+      return
+    }
+    let active = 'mymemory'
+    if (typeof globalThis.Translator?.availability === 'function') {
+      try {
+        const status = await globalThis.Translator.availability({
+          sourceLanguage: 'en',
+          targetLanguage: to,
+        })
+        if (status === 'available' || status === 'downloadable' || status === 'downloading') {
+          active = 'chrome-builtin'
+        }
+      } catch {
+        /* fall back to mymemory */
+      }
+    }
+    badge.textContent = `provider: ${active}`
+  }
+
+  async function startWeaver(to, fromUrl = false) {
+    if (weaver) {
+      await weaver.setLanguage(to)
+      return weaver
+    }
+    pendingLang = to
+    if (initPromise) return initPromise
+    initPromise = (async () => {
+      const instance = await weave({
+        to: fromUrl ? 'auto' : 'en',
+        from: 'en',
+        providers: chain,
+        cache: 'memory',
+        iframes: true,
+        urlParam: true,
+        overrides: { es: { 'Welcome to the store.': 'Bienvenido a la tienda. (override)' } },
+        glossary: {
+          'LingoWeave Cloud': 'LingoWeave Cloud',
+          'Acme Corporation': 'Acme Corporation',
+        },
+        onProgress: render,
+        onError: (error, context) => console.warn(context.provider, error.message),
+      })
+      weaver = instance
+      weaver.on('languagechange', ({ language }) => {
+        if (language === weaver.sourceLanguage) {
+          stats.textContent = 'source language'
+        } else {
+          render(weaver.stats())
+        }
+        void updateProviderBadge(language)
+      })
+      switcher.weaver = weaver
+      while (pendingLang && pendingLang !== weaver.language) {
+        const next = pendingLang
+        await weaver.setLanguage(next)
+      }
+      await updateProviderBadge(weaver.language)
+      await weaver.whenIdle()
+      render(weaver.stats())
+      return weaver
+    })()
+    try {
+      return await initPromise
+    } finally {
+      initPromise = null
+    }
+  }
+
   // First pick creates the weaver; after that the element drives setLanguage() itself.
-  switcher.addEventListener('lingo-change', async (event) => {
+  switcher.addEventListener('lingo-change', (event) => {
     if (weaver) return
     event.preventDefault()
     const to = event.detail.language
-    if (to === 'en') return
-    weaver = await weave({
-      to,
-      from: 'en',
-      providers: chain,
-      cache: 'memory',
-      overrides: { es: { 'Welcome to the store.': 'Bienvenido a la tienda. (override)' } },
-      glossary: { 'Acme Corporation': 'Acme Corporation' },
-      onProgress: render,
-      onError: (error, context) => console.warn(context.provider, error.message),
-    })
-    switcher.weaver = weaver
-    badge.textContent = `provider: ${useFake ? 'fake' : ('Translator' in globalThis ? 'chrome-builtin' : 'mymemory')}`
-    await weaver.whenIdle()
-    render(weaver.stats())
+    if (to === 'en' && !initPromise) return
+    switcher.value = to
+    void startWeaver(to)
   })
+
+  exportBtn.onclick = () => {
+    const json = JSON.stringify(weaver ? weaver.export() : {}, null, 2)
+    if (!exportOutput.classList.contains('hidden') && exportOutput.textContent === json) {
+      exportOutput.classList.add('hidden')
+      return
+    }
+    exportOutput.textContent = json
+    exportOutput.classList.remove('hidden')
+    navigator.clipboard?.writeText(json).catch(() => {})
+  }
+
+  const initialLang = params.get('lang')
+  if (initialLang && initialLang !== 'en') {
+    switcher.value = initialLang
+    void startWeaver(initialLang, true)
+  }
 </script>
 </body>
 </html>

@@ -223,6 +223,45 @@ describe('DomObserver, surviving framework re-renders', () => {
 
     expect(newNodes(onNewContent)).toContain(input)
   })
+
+  it('forgets a removed attribute without re-reporting the element', async () => {
+    document.body.innerHTML = '<input placeholder="Search" title="Find">'
+    const { observer, applier, onNewContent, translateAll } = harness()
+    active = observer
+
+    translateAll((s) => `[${s}]`)
+    await settle()
+
+    const input = document.querySelector('input') as HTMLInputElement
+    input.removeAttribute('placeholder')
+    await settle()
+
+    expect(applier.attributeStateOf(input, 'placeholder')).toBeUndefined()
+    expect(applier.attributeStateOf(input, 'title')?.source).toBe('Find')
+    expect(onNewContent).not.toHaveBeenCalled()
+  })
+
+  it('routes attribute changes to onAttributeChange when provided', async () => {
+    document.body.innerHTML = '<div title="Old"><p>Child</p></div>'
+    const applier = new Applier()
+    const onNewContent = vi.fn<(nodes: Node[]) => void>()
+    const onAttributeChange = vi.fn<(el: Element, attr: string) => void>()
+    const observer = new DomObserver(applier, {
+      onNewContent,
+      onTextReset: vi.fn(),
+      onAttributeReset: vi.fn(),
+      onAttributeChange,
+    })
+    observer.observe(document.body)
+    active = observer
+
+    const div = document.querySelector('div') as HTMLElement
+    div.setAttribute('title', 'New')
+    await settle()
+
+    expect(onAttributeChange).toHaveBeenCalledWith(div, 'title')
+    expect(onNewContent).not.toHaveBeenCalled()
+  })
 })
 
 describe('DomObserver, scope and cost', () => {
@@ -355,5 +394,145 @@ describe('DomObserver, lifecycle', () => {
     active = observer
     observer.observe(document.body)
     expect(observer.rootCount).toBe(1)
+  })
+
+  it('drops nested descendants even when more than 40 nodes arrive in one batch', async () => {
+    const { observer, onNewContent } = harness()
+    active = observer
+
+    const container = document.createElement('section')
+    document.body.append(container)
+    // Append 60 descendants in the same tick so MutationObserver delivers > 40
+    // added nodes (container plus every child) in a single callback batch.
+    for (let i = 0; i < 60; i++) {
+      const p = document.createElement('p')
+      p.textContent = `Row ${i}`
+      container.append(p)
+    }
+    await settle()
+
+    expect(newNodes(onNewContent)).toEqual([container])
+  })
+
+  it('skips nodes added and removed in the same tick', async () => {
+    const { observer, onNewContent } = harness()
+    active = observer
+
+    const transient = document.createElement('div')
+    transient.textContent = 'Flash'
+    document.body.append(transient)
+    transient.remove()
+
+    const transientText = document.createTextNode('Brief')
+    document.body.append(transientText)
+    transientText.remove()
+
+    await settle()
+    expect(onNewContent).not.toHaveBeenCalled()
+  })
+
+  it('skips characterData and attribute mutations on nodes disconnected in the same tick', async () => {
+    document.body.innerHTML = '<p>Hello</p><input placeholder="Search">'
+    const { observer, onNewContent, onTextReset, onAttributeReset, translateAll } = harness()
+    active = observer
+
+    translateAll((s) => `[${s}]`)
+    await settle()
+
+    const p = document.querySelector('p') as HTMLElement
+    const text = p.firstChild as Text
+    const input = document.querySelector('input') as HTMLInputElement
+
+    text.nodeValue = 'Goodbye'
+    p.remove()
+    input.setAttribute('placeholder', 'Filter')
+    input.remove()
+
+    await settle()
+    expect(onNewContent).not.toHaveBeenCalled()
+    expect(onTextReset).not.toHaveBeenCalled()
+    expect(onAttributeReset).not.toHaveBeenCalled()
+  })
+
+  it('prunes disconnected shadow roots when their host is unmounted', async () => {
+    document.body.innerHTML = '<my-card></my-card>'
+    const host = document.body.firstElementChild as HTMLElement
+    const shadow = host.attachShadow({ mode: 'open' })
+
+    const { observer } = harness()
+    active = observer
+    observer.observe(shadow)
+    expect(observer.rootCount).toBe(2)
+
+    host.remove()
+    await settle()
+
+    expect(observer.rootCount).toBe(1)
+  })
+
+  it('prunes disconnected roots on observe, rebind, and refuses already-disconnected roots', () => {
+    const detached = document.createElement('div')
+    const detachedShadow = detached.attachShadow({ mode: 'open' })
+
+    const { observer } = harness()
+    active = observer
+
+    // Already-disconnected roots are ignored.
+    observer.observe(detached)
+    observer.observe(detachedShadow)
+    expect(observer.rootCount).toBe(1)
+
+    // Disconnecting a host while paused is cleaned up on resume() (rebind).
+    const host1 = document.createElement('my-card')
+    const shadow1 = host1.attachShadow({ mode: 'open' })
+    document.body.append(host1)
+    observer.observe(shadow1)
+    expect(observer.rootCount).toBe(2)
+
+    observer.pause()
+    host1.remove()
+    observer.resume()
+    expect(observer.rootCount).toBe(1)
+
+    // Disconnecting a host and observing a new root prunes the stale one immediately.
+    const host2 = document.createElement('my-card')
+    const shadow2 = host2.attachShadow({ mode: 'open' })
+    const host3 = document.createElement('my-card')
+    const shadow3 = host3.attachShadow({ mode: 'open' })
+    document.body.append(host2, host3)
+    observer.observe(shadow2)
+    expect(observer.rootCount).toBe(2)
+
+    host2.remove()
+    observer.observe(shadow3)
+    expect(observer.rootCount).toBe(2)
+  })
+
+  it('invalidates parent block state when a block member text node changes to new text', async () => {
+    document.body.innerHTML = '<p>Only <b>signed-in</b> users can post.</p>'
+    const { observer, applier, onNewContent } = harness()
+    active = observer
+
+    const block = scan(document.body, new TranslationFilter()).units.find(
+      (u) => u.kind === 'block',
+    )
+    expect(block?.kind).toBe('block')
+    if (block?.kind !== 'block') return
+
+    const map = new Map<Text, string>()
+    block.nodes.forEach((n, i) => map.set(n, `[${block.sources[i]}]`))
+    applier.applyBlock(block, map)
+    await settle()
+
+    const paragraph = document.querySelector('p') as HTMLElement
+    const boldText = (document.querySelector('b') as HTMLElement).firstChild as Text
+    expect(applier.blockStateOf(paragraph)).toBe(block)
+
+    boldText.nodeValue = 'verified'
+    await settle()
+
+    expect(applier.textStateOf(boldText)).toBeUndefined()
+    expect(applier.blockStateOf(paragraph)).toBeUndefined()
+    expect(newNodes(onNewContent)).toContain(boldText)
   })
 })

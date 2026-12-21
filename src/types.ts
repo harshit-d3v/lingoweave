@@ -34,6 +34,9 @@ export interface Provider {
 
   /** Max separate strings the provider accepts in one request. Default 100. */
   readonly maxBatchSize?: number
+
+  /** Optional cleanup hook called when the weaver is destroyed. */
+  destroy?(): void | Promise<void>
 }
 
 /** What kind of thing a {@link TranslationUnit} points at. */
@@ -103,11 +106,30 @@ export interface BlockUnit {
 
 export type TranslationUnit = TextUnit | AttributeUnit | BlockUnit
 
-/** How aggressively to hide un-translated text during the first pass. */
-export type CloakMode = 'none' | 'blur' | 'hide'
-
 /** Where translations are persisted between visits. */
 export type CacheMode = 'memory' | 'indexeddb' | false
+
+/** Anti-FOUT cloaking mode while initial translations are in flight. */
+export type CloakMode = 'none' | 'blur' | 'hide'
+
+/** Options for viewport-lazy translation via `IntersectionObserver`. */
+export interface LazyOptions {
+  /** Root margin passed to `IntersectionObserver`. Default `'200px'`. */
+  rootMargin?: string
+}
+
+/**
+ * A glossary entry value: either one fixed string across all target languages
+ * or a per-language map (`{ es: 'Panel', 'pt-BR': 'Painel' }`).
+ */
+export type GlossaryValue = string | Partial<Record<LanguageCode, string>>
+
+/** Events emitted by `LingoWeave.on()` / `off()`. */
+export interface WeaveEventMap {
+  languagechange: { language: LanguageCode; previous: LanguageCode }
+  idle: { stats: Stats }
+  error: { error: Error; provider?: string; texts?: string[] }
+}
 
 export interface WeaveOptions {
   /**
@@ -132,26 +154,14 @@ export interface WeaveOptions {
   cache?: CacheMode
 
   /**
-   * Pre-translated strings, keyed by language. Produced by
-   * `npx lingoweave extract`. Seeded entries cost nothing and apply
-   * synchronously, which is what removes the un-translated flash.
+   * Pre-translated strings, keyed by language and source string (as produced by
+   * `weaver.export()`). Seeded entries cost nothing and apply synchronously,
+   * which is what removes the un-translated flash.
    */
   dictionaries?: Partial<Record<LanguageCode, Record<string, string>>>
 
-  /** Translate what is on screen first. Strongly recommended. */
-  lazy?: boolean
-
-  /** Walk into open shadow roots. Default `true`. */
+  /** Walk into open shadow roots (and closed roots when `lingoweave/preload` is loaded). Default `true`. */
   shadowDom?: boolean
-
-  /**
-   * Also register roots created with `mode: 'closed'`. Requires
-   * `lingoweave/preload` to run before any component calls `attachShadow`.
-   */
-  closedShadowDom?: boolean
-
-  /** Walk into same-origin iframes. Default `false`. */
-  iframes?: boolean
 
   /** Extra attributes to translate, added to the defaults. */
   attributes?: string[]
@@ -160,10 +170,11 @@ export interface WeaveOptions {
   ignore?: string[]
 
   /**
-   * Terms that must survive untranslated, brand names, product names.
-   * Keys are matched case-sensitively as whole words.
+   * Terms preserved or pinned to per-language equivalents inside sentences as
+   * well as standalone nodes. Keys are matched case-sensitively with Unicode
+   * word boundaries (and directly in CJK scripts).
    */
-  glossary?: Record<string, string>
+  glossary?: Record<string, GlossaryValue>
 
   /** Hand-written translations that beat the machine, keyed by language. */
   overrides?: Partial<Record<LanguageCode, Record<string, string>>>
@@ -171,19 +182,31 @@ export interface WeaveOptions {
   /** Flip `dir` and `<html lang>` for RTL languages. Default `true`. */
   rtl?: boolean
 
-  cloak?: CloakMode
-
-  /** Milliseconds before {@link cloak} gives up and reveals the page anyway. */
-  cloakTimeout?: number
-
   /** Persist the visitor's language choice. Default `true`. */
   persistChoice?: boolean
+
+  /** Anti-FOUT cloak while initial translations load. Default `'none'`. */
+  cloak?: CloakMode
+
+  /** Safety timeout in ms before automatically uncloaking. Default `2500`. */
+  cloakTimeout?: number
+
+  /** Translate body units lazily as they enter the viewport. Default `false`. */
+  lazy?: boolean | LazyOptions
+
+  /** Translate same-origin `<iframe>` documents automatically. Default `false`. */
+  iframes?: boolean
+
+  /** Sync language with a URL query parameter (`true` -> `'lang'`, or custom param name). Default `false`. */
+  urlParam?: boolean | string
+
+  onLanguageChange?: (language: LanguageCode, previous: LanguageCode) => void
 
   onProgress?: (stats: Stats) => void
 
   onError?: (error: Error, context: { provider?: string; texts?: string[] }) => void
 
-  /** Log every decision to the console, and expose the debug overlay. */
+  /** Log warnings to the console. Default `true` (set `false` to silence). */
   debug?: boolean
 }
 

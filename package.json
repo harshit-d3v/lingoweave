@@ -1,6 +1,6 @@
 {
   "name": "lingoweave",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Drop-in automatic translation for your whole website. Translates every element (dropdowns, submenus, modals, tooltips and anything injected later), pierces Shadow DOM, and never breaks React.",
   "keywords": [
     "translate",
@@ -35,7 +35,12 @@
     "node": ">=18"
   },
   "sideEffects": [
-    "./dist/lingoweave.global.js"
+    "./dist/lingoweave.global.js",
+    "./dist/preload.global.js",
+    "./dist/preload.js",
+    "./dist/preload.cjs",
+    "./dist/switcher.js",
+    "./dist/switcher.cjs"
   ],
   "main": "./dist/index.cjs",
   "module": "./dist/index.js",
@@ -63,6 +68,11 @@
       "import": "./dist/react.js",
       "require": "./dist/react.cjs"
     },
+    "./preload": {
+      "types": "./dist/preload.d.ts",
+      "import": "./dist/preload.js",
+      "require": "./dist/preload.cjs"
+    },
     "./package.json": "./package.json"
   },
   "files": [
@@ -71,14 +81,14 @@
     "LICENSE"
   ],
   "scripts": {
-    "build": "tsup && tsc -p tsconfig.build.json",
+    "build": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\" && tsup && tsc -p tsconfig.build.json",
     "dev": "tsup --watch",
     "test": "vitest run",
     "test:watch": "vitest",
     "typecheck": "tsc --noEmit",
     "size": "size-limit",
     "prepublishOnly": "npm run typecheck && npm run test && npm run build",
-    "build:demo": "npm run build && node -e \"require('fs').copyFileSync('dist/lingoweave.global.js','demo/lingoweave.global.js')\"",
+    "build:demo": "npm run build && node -e \"const fs=require('fs');fs.copyFileSync('dist/lingoweave.global.js','demo/lingoweave.global.js');fs.copyFileSync('dist/preload.global.js','demo/preload.global.js')\"",
     "pretest:browser": "npm run build:demo",
     "test:browser": "playwright test"
   },

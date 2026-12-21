@@ -10,6 +10,7 @@ export default defineConfig([
       providers: 'src/providers.ts',
       switcher: 'src/switcher.ts',
       react: 'src/react.tsx',
+      preload: 'src/preload.ts',
     },
     format: ['esm', 'cjs'],
     // Declarations come from `tsc -p tsconfig.build.json` instead. tsup's
@@ -17,9 +18,9 @@ export default defineConfig([
     // ("Cannot read properties of undefined (reading 'useCaseSensitiveFileNames')"),
     // since it expects the old JS compiler API.
     dts: false,
-    clean: true,
+    clean: false,
     treeshake: true,
-    splitting: false,
+    splitting: true,
     sourcemap: true,
     target: 'es2020',
     external: ['react'],
@@ -35,6 +36,18 @@ export default defineConfig([
     // far, and it maps minified CDN output that npm consumers never load.
     // The esm/cjs builds keep their maps, which is where debugging actually
     // happens.
+    sourcemap: false,
+    target: 'es2020',
+    dts: false,
+    clean: false,
+  },
+  // Tiny preload script for <head> to capture closed Shadow DOM roots before custom elements register.
+  {
+    entry: { preload: 'src/preload.ts' },
+    format: ['iife'],
+    globalName: 'lingoweavePreload',
+    outExtension: () => ({ js: '.global.js' }),
+    minify: true,
     sourcemap: false,
     target: 'es2020',
     dts: false,

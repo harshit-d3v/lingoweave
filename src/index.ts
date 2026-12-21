@@ -43,12 +43,15 @@ export type {
   BlockUnit,
   CacheMode,
   CloakMode,
+  GlossaryValue,
   LanguageCode,
+  LazyOptions,
   Provider,
   Stats,
   TextUnit,
   TranslationUnit,
   UnitKind,
+  WeaveEventMap,
   WeaveOptions,
 } from './types.js'
 

@@ -1,4 +1,4 @@
-import { isTranslatableText, skipsContent, splitWhitespace } from './surface.js'
+import { isTranslatableText, skipsContent } from './surface.js'
 
 export interface FilterOptions {
   /** CSS selectors whose subtrees are left alone. */
@@ -7,39 +7,31 @@ export interface FilterOptions {
   onWarning?: (message: string) => void
 }
 
+const attr = (el: Element, name: string): string | null =>
+  el.getAttribute(name)?.toLowerCase() ?? null
+
 /**
  * Decides what the scanner is allowed to touch.
  *
- * Deliberately does **not** skip hidden elements. A closed dropdown, a collapsed
- * submenu and an unopened modal are all `display: none` at first paint, and they
- * are exactly the content people complain never gets translated. Skipping them
- * would be cheaper and wrong.
+ * Deliberately does **not** skip hidden elements so closed dropdowns, collapsed
+ * submenus and unopened modals are translated before they open.
  */
 export class TranslationFilter {
   private readonly ignoreSelector: string | null
 
-  constructor(private readonly options: FilterOptions = {}) {
+  constructor(options: FilterOptions = {}) {
     this.ignoreSelector = compileSelector(options.ignore, options.onWarning)
   }
 
-  /**
-   * Whether to ignore this element completely, attributes included.
-   *
-   * Everything here is an explicit "leave this alone" from the page author, so
-   * unlike {@link skipsChildren} it also suppresses attribute translation.
-   */
-  skipsSubtree(element: Element): boolean {
-    // The standard opt-out, honoured by browsers and every major MT vendor.
-    if (element.getAttribute('translate') === 'no') return true
-
-    // Google's long-standing convention, which plenty of sites already use.
+  /** Explicit opt-outs that cannot be overridden by a descendant's `translate="yes"`. */
+  skipsHard(element: Element): boolean {
     if (element.classList?.contains('notranslate')) return true
 
-    if (element.hasAttribute('data-lw-ignore')) return true
+    const ig = attr(element, 'data-lw-ignore')
+    if (ig !== null && ig !== 'false') return true
 
-    // Editable regions hold the user's own words, mid-composition.
-    const editable = element.getAttribute('contenteditable')
-    if (editable !== null && editable !== 'false') return true
+    const ed = attr(element, 'contenteditable')
+    if (ed !== null && ed !== 'false') return true
 
     if (this.ignoreSelector !== null) {
       try {
@@ -52,10 +44,12 @@ export class TranslationFilter {
     return false
   }
 
-  /**
-   * Whether to stop descending, having already read this element's attributes.
-   * Tag-based: `<code>`, `<textarea>`, `<script>` and friends.
-   */
+  /** Whether to ignore this element completely, attributes included. */
+  skipsSubtree(element: Element): boolean {
+    return attr(element, 'translate') === 'no' || this.skipsHard(element)
+  }
+
+  /** Whether to stop descending, having already read this element's attributes. */
   skipsChildren(element: Element): boolean {
     return skipsContent(element)
   }
@@ -63,34 +57,39 @@ export class TranslationFilter {
   /** Whether a text node carries prose worth sending to a provider. */
   acceptsText(node: Text): boolean {
     const raw = node.nodeValue
-    if (raw === null || raw.length === 0) return false
-    const { core } = splitWhitespace(raw)
-    if (core.length === 0) return false
-    return isTranslatableText(core)
+    return raw !== null && isTranslatableText(raw)
   }
 
   /** Whether an attribute value is worth sending. */
   acceptsAttribute(value: string): boolean {
-    return value.trim().length > 0 && isTranslatableText(value)
+    return isTranslatableText(value)
   }
+}
+
+/** Whether the element explicitly re-enables translation (`translate="yes"` or `translate=""`). */
+export function isTranslateYes(element: Element): boolean {
+  const value = attr(element, 'translate')
+  return value === '' || value === 'yes'
 }
 
 function compileSelector(
   selectors: readonly string[] | undefined,
   onWarning?: (message: string) => void,
 ): string | null {
-  if (!selectors || selectors.length === 0) return null
+  if (!selectors?.length) return null
+  if (typeof document === 'undefined') {
+    return selectors.filter((s) => s.trim()).join(',') || null
+  }
 
+  const probe = document.createDocumentFragment()
   const valid: string[] = []
   for (const selector of selectors) {
     try {
-      // Cheapest way to validate without a live element.
-      document.createDocumentFragment().querySelector(selector)
+      probe.querySelector(selector)
       valid.push(selector)
     } catch {
-      onWarning?.(`lingoweave: ignoring invalid selector ${JSON.stringify(selector)}`)
+      onWarning?.(`lingoweave: invalid selector ${JSON.stringify(selector)}`)
     }
   }
-
-  return valid.length > 0 ? valid.join(',') : null
+  return valid.join(',') || null
 }

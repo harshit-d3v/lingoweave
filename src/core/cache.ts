@@ -23,24 +23,28 @@ const LS_MAX_CHARS = 1_500_000
  * some private-browsing modes.
  */
 export class TranslationCache {
-  private readonly entries = new Map<string, string>()
+  /** All in-memory entries (seeded + persisted + runtime). */
+  private readonly m = new Map<string, string>()
   /** Written since the last flush. */
-  private readonly pending = new Map<string, string>()
+  private readonly p = new Map<string, string>()
   /** Seeded from dictionaries, never written back to storage. */
-  private readonly seeded = new Set<string>()
+  private readonly s = new Set<string>()
+  private readonly k: CacheMode
 
-  private db: IDBDatabase | null = null
-  private useLocalStorage = false
-  private flushTimer: ReturnType<typeof setTimeout> | null = null
-  private opened = false
+  private d: IDBDatabase | null = null
+  private l = false
+  private t: ReturnType<typeof setTimeout> | null = null
+  private o = false
 
   hits = 0
   misses = 0
 
-  constructor(private readonly mode: CacheMode = 'indexeddb') {}
+  constructor(mode: CacheMode = 'indexeddb') {
+    this.k = mode
+  }
 
   get size(): number {
-    return this.entries.size
+    return this.m.size
   }
 
   /**
@@ -48,42 +52,62 @@ export class TranslationCache {
    * to skip entirely, the cache degrades to memory-only rather than failing.
    */
   async open(): Promise<void> {
-    if (this.opened || this.mode !== 'indexeddb') {
-      this.opened = true
-      return
-    }
-    this.opened = true
+    if (this.o) return
+    this.o = true
+    if (this.k !== 'indexeddb') return
 
     try {
-      this.db = await openDatabase()
-      const stored = await readAll(this.db)
+      this.d = await openDatabase()
+      const stored = await idbTx<Array<[string, string]>>(
+        this.d,
+        'readonly',
+        (store, resolve, reject) => {
+          const out: Array<[string, string]> = []
+          const cursor = store.openCursor()
+          cursor.onsuccess = () => {
+            const c = cursor.result
+            if (!c) return resolve(out)
+            if (typeof c.key === 'string' && typeof c.value === 'string') {
+              out.push([c.key, c.value])
+            }
+            c.continue()
+          }
+          cursor.onerror = () => reject(cursor.error)
+        },
+      )
       for (const [key, value] of stored) {
         // Dictionary seeds are authoritative; don't let stale storage win.
-        if (!this.seeded.has(key)) this.entries.set(key, value)
+        if (!this.s.has(key)) this.m.set(key, value)
       }
     } catch {
-      this.db = null
-      this.readLocalStorage()
+      this.d = null
+      this.r()
     }
   }
 
   /** Synchronous by design, see the class note. */
   get(key: string): string | undefined {
-    const found = this.entries.get(key)
+    const found = this.m.get(key)
     if (found === undefined) this.misses++
     else this.hits++
     return found
   }
 
   has(key: string): boolean {
-    return this.entries.has(key)
+    return this.m.has(key)
   }
 
   set(key: string, value: string): void {
-    this.entries.set(key, value)
-    if (this.mode === false || this.mode === 'memory') return
-    this.pending.set(key, value)
-    this.scheduleFlush()
+    if (this.k === false) return
+    this.m.set(key, value)
+    if (this.k === 'memory') return
+    this.p.set(key, value)
+    if (this.t === null) {
+      this.t = setTimeout(() => {
+        this.t = null
+        void this.flush()
+      }, 1000)
+    }
   }
 
   /**
@@ -92,97 +116,112 @@ export class TranslationCache {
    * already the source of truth.
    */
   seed(dictionary: Record<string, string>): void {
-    for (const key of Object.keys(dictionary)) {
-      const value = dictionary[key]
+    for (const [key, value] of Object.entries(dictionary)) {
       if (value === undefined) continue
-      this.entries.set(key, value)
-      this.seeded.add(key)
+      this.m.set(key, value)
+      this.s.add(key)
     }
+  }
+
+  /** Whether this key came from a dictionary seed rather than runtime translation. */
+  isSeeded(key: string): boolean {
+    return this.s.has(key)
   }
 
   /** Everything learned at runtime, ready to be committed as a dictionary. */
   export(): Record<string, string> {
     const out: Record<string, string> = {}
-    for (const [key, value] of this.entries) {
-      if (!this.seeded.has(key)) out[key] = value
+    for (const [key, value] of this.m) {
+      if (!this.s.has(key)) out[key] = value
     }
     return out
   }
 
-  private scheduleFlush(): void {
-    if (this.flushTimer !== null) return
-    this.flushTimer = setTimeout(() => {
-      this.flushTimer = null
-      void this.flush()
-    }, 1000)
+  private c(): void {
+    if (this.t !== null) {
+      clearTimeout(this.t)
+      this.t = null
+    }
   }
 
   /** Push pending writes to storage. Never rejects. */
   async flush(): Promise<void> {
-    if (this.flushTimer !== null) {
-      clearTimeout(this.flushTimer)
-      this.flushTimer = null
-    }
-    if (this.pending.size === 0) return
+    this.c()
+    if (this.p.size === 0) return
 
-    const batch = [...this.pending]
-    this.pending.clear()
+    const batch = [...this.p]
+    this.p.clear()
 
     try {
-      if (this.db) await writeAll(this.db, batch)
-      else if (this.useLocalStorage) this.writeLocalStorage()
+      if (this.d) {
+        await idbTx<void>(this.d, 'readwrite', (store) => {
+          for (const [key, value] of batch) store.put(value, key)
+        })
+      } else if (this.l) {
+        this.w()
+      }
     } catch {
       // Storage is a nicety. Losing a write costs one re-translation later.
     }
   }
 
   async clear(): Promise<void> {
-    this.entries.clear()
-    this.pending.clear()
-    this.seeded.clear()
-    this.hits = 0
-    this.misses = 0
+    this.m.clear()
+    this.p.clear()
+    this.s.clear()
+    this.hits = this.misses = 0
     try {
-      if (this.db) await clearStore(this.db)
-      if (this.useLocalStorage) localStorage.removeItem(LS_KEY)
+      if (this.d) await idbTx<void>(this.d, 'readwrite', (store) => store.clear())
+      if (this.l) localStorage.removeItem(LS_KEY)
     } catch {
       /* ignore */
     }
   }
 
   close(): void {
-    if (this.flushTimer !== null) {
-      clearTimeout(this.flushTimer)
-      this.flushTimer = null
-    }
-    this.db?.close()
-    this.db = null
+    this.c()
+    this.d?.close()
+    this.d = null
   }
 
-  private readLocalStorage(): void {
+  private r(): void {
+    let raw: string | null
     try {
-      const raw = localStorage.getItem(LS_KEY)
-      this.useLocalStorage = true
-      if (!raw) return
-      const parsed = JSON.parse(raw) as Record<string, string>
-      for (const key of Object.keys(parsed)) {
-        const value = parsed[key]
-        if (value !== undefined && !this.seeded.has(key)) this.entries.set(key, value)
+      raw = localStorage.getItem(LS_KEY)
+      this.l = true
+    } catch {
+      this.l = false
+      return
+    }
+    if (!raw) return
+
+    try {
+      const parsed: unknown = JSON.parse(raw)
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return
+      for (const [key, value] of Object.entries(parsed)) {
+        if (typeof value === 'string' && !this.s.has(key)) {
+          this.m.set(key, value)
+        }
       }
     } catch {
-      this.useLocalStorage = false
+      // Corrupt payload; start empty and let the next flush overwrite it.
     }
   }
 
-  private writeLocalStorage(): void {
+  private w(): void {
     // Insertion order gives us a cheap FIFO trim when we approach the quota.
-    let payload = this.export()
+    const payload = this.export()
+    const keys = Object.keys(payload)
+    let start = 0
     let serialized = JSON.stringify(payload)
 
-    if (serialized.length > LS_MAX_CHARS) {
-      const keys = Object.keys(payload)
-      const keep = keys.slice(Math.floor(keys.length / 2))
-      payload = Object.fromEntries(keep.map((k) => [k, payload[k] as string]))
+    while (serialized.length > LS_MAX_CHARS && start < keys.length) {
+      const next = start + Math.max(1, (keys.length - start) >> 1)
+      while (start < next) {
+        const key = keys[start++]!
+        delete payload[key]
+        this.m.delete(key)
+      }
       serialized = JSON.stringify(payload)
     }
 
@@ -190,66 +229,36 @@ export class TranslationCache {
       localStorage.setItem(LS_KEY, serialized)
     } catch {
       // Quota exceeded even after trimming, give up on persistence.
-      this.useLocalStorage = false
+      this.l = false
     }
   }
 }
 
 function openDatabase(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
-    if (typeof indexedDB === 'undefined') {
-      reject(new Error('indexedDB unavailable'))
-      return
+    if (typeof indexedDB === 'undefined') return reject()
+    const req = indexedDB.open(DB_NAME, DB_VERSION)
+    req.onupgradeneeded = () => {
+      if (!req.result.objectStoreNames.contains(STORE)) req.result.createObjectStore(STORE)
     }
-    const request = indexedDB.open(DB_NAME, DB_VERSION)
-    request.onupgradeneeded = () => {
-      const db = request.result
-      if (!db.objectStoreNames.contains(STORE)) db.createObjectStore(STORE)
-    }
-    request.onsuccess = () => resolve(request.result)
-    request.onerror = () => reject(request.error ?? new Error('indexedDB open failed'))
-    request.onblocked = () => reject(new Error('indexedDB blocked'))
+    req.onsuccess = () => resolve(req.result)
+    req.onerror = req.onblocked = () => reject(req.error)
   })
 }
 
-function readAll(db: IDBDatabase): Promise<Array<[string, string]>> {
+function idbTx<T>(
+  db: IDBDatabase,
+  mode: IDBTransactionMode,
+  run: (
+    store: IDBObjectStore,
+    resolve: (value: T) => void,
+    reject: (reason?: unknown) => void,
+  ) => void,
+): Promise<T> {
   return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE, 'readonly')
-    const store = tx.objectStore(STORE)
-    const out: Array<[string, string]> = []
-    const cursor = store.openCursor()
-
-    cursor.onsuccess = () => {
-      const c = cursor.result
-      if (!c) {
-        resolve(out)
-        return
-      }
-      if (typeof c.key === 'string' && typeof c.value === 'string') {
-        out.push([c.key, c.value])
-      }
-      c.continue()
-    }
-    cursor.onerror = () => reject(cursor.error ?? new Error('indexedDB read failed'))
-  })
-}
-
-function writeAll(db: IDBDatabase, batch: Array<[string, string]>): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE, 'readwrite')
-    const store = tx.objectStore(STORE)
-    for (const [key, value] of batch) store.put(value, key)
-    tx.oncomplete = () => resolve()
-    tx.onerror = () => reject(tx.error ?? new Error('indexedDB write failed'))
-    tx.onabort = () => reject(tx.error ?? new Error('indexedDB write aborted'))
-  })
-}
-
-function clearStore(db: IDBDatabase): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE, 'readwrite')
-    tx.objectStore(STORE).clear()
-    tx.oncomplete = () => resolve()
-    tx.onerror = () => reject(tx.error ?? new Error('indexedDB clear failed'))
+    const tx = db.transaction(STORE, mode)
+    tx.onerror = tx.onabort = () => reject(tx.error)
+    if (mode === 'readwrite') tx.oncomplete = () => resolve(undefined as T)
+    run(tx.objectStore(STORE), resolve, reject)
   })
 }

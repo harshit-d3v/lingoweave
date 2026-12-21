@@ -1,40 +1,31 @@
-import type { AttributeUnit, TextUnit, TranslationUnit } from '../types.js'
-import type { TranslationFilter } from './filter.js'
+import type { TranslationUnit } from '../types.js'
+import { isTranslateYes, type TranslationFilter } from './filter.js'
 import { serializeBlock } from './segmenter.js'
 import { splitWhitespace, translatableAttributes } from './surface.js'
+
+const SHADOW_REGISTRY_KEY = Symbol.for('lingoweave.shadowRegistry')
 
 export interface ScanOptions {
   /** Extra attribute names, appended to the built-in list. */
   attributes?: readonly string[]
-  /** Collect open shadow roots encountered on the way. Default `true`. */
+  /** Collect open shadow roots (and preloaded closed shadow roots). Default `true`. */
   shadowDom?: boolean
-  /**
-   * Merge a block's inline children into one sentence before translating.
-   * Default `true`; turning it off translates every text node separately, which
-   * is cheaper to reason about but noticeably worse in inflected languages.
-   */
+  /** Collect `<iframe>` elements encountered on the way. Default `false`. */
+  iframes?: boolean
+  /** Merge a block's inline children into one sentence before translating. Default `true`. */
   segment?: boolean
 }
 
 export interface ScanResult {
   units: TranslationUnit[]
-  /**
-   * Open shadow roots found while walking. The caller scans and observes each
-   * one separately, a shadow root is its own tree with its own mutations.
-   */
+  /** Shadow roots (open, plus closed when `lingoweave/preload` is installed) found while walking. */
   shadowRoots: ShadowRoot[]
+  /** `<iframe>` elements found while walking when `options.iframes` is `true`. */
+  iframes: HTMLIFrameElement[]
 }
 
 /**
  * Collect every translatable thing under `root`, in document order.
- *
- * Hand-rolled iterative walk rather than `TreeWalker`, for two reasons that
- * both matter here. `TreeWalker` cannot cross a shadow boundary at all, and its
- * filter has no way to say "read this element's attributes but do not descend
- * into it", which is exactly what `<textarea placeholder="…">` needs.
- *
- * Document order is preserved so the queue's viewport priority lines up with
- * what the visitor actually sees first.
  */
 export function scan(
   root: Node,
@@ -43,53 +34,74 @@ export function scan(
 ): ScanResult {
   const units: TranslationUnit[] = []
   const shadowRoots: ShadowRoot[] = []
+  const iframes: HTMLIFrameElement[] = []
   const extraAttributes = options.attributes ?? []
   const collectShadow = options.shadowDom !== false
+  const collectIframes = options.iframes === true
   const useSegments = options.segment !== false
-
-  /** Text nodes already covered by a block segment, so not emitted alone. */
   let segmentedNodes: Set<Text> | null = null
 
-  // The observer hands us bare text nodes when a framework appends one.
-  if (isText(root)) {
-    const unit = toTextUnit(root, filter)
-    return { units: unit ? [unit] : [], shadowRoots }
-  }
-
+  const start = root.nodeType === 9 ? ((root as Document).documentElement ?? root) : root
   const stack: Node[] = []
-  pushChildren(stack, resolveStart(root))
-
-  // The root element's own attributes are never reached by a child walk.
-  if (isElement(root) && !filter.skipsSubtree(root)) {
-    collectAttributes(root, filter, extraAttributes, units)
-    if (collectShadow) collectShadowRoot(root, shadowRoots)
-  }
+  if (start.nodeType === 1 || start.nodeType === 3) stack.push(start)
+  else pushChildren(stack, start)
 
   while (stack.length > 0) {
     const node = stack.pop() as Node
 
-    if (isText(node)) {
-      // Already folded into a block segment by an ancestor, which was visited
-      // first because the walk is depth-first from the top.
-      if (segmentedNodes?.has(node)) continue
-      const unit = toTextUnit(node, filter)
-      if (unit) units.push(unit)
+    if (node.nodeType === 3) {
+      const text = node as Text
+      if (!segmentedNodes?.has(text) && filter.acceptsText(text)) {
+        const { prefix, core, suffix } = splitWhitespace(text.nodeValue ?? '')
+        units.push({ kind: 'text', node: text, source: core, prefix, suffix })
+      }
       continue
     }
 
-    if (!isElement(node)) continue
-    if (filter.skipsSubtree(node)) continue
+    if (node.nodeType !== 1) continue
+    const el = node as Element
 
-    collectAttributes(node, filter, extraAttributes, units)
-    if (collectShadow) collectShadowRoot(node, shadowRoots)
+    if (filter.skipsSubtree(el)) {
+      if (!filter.skipsHard(el) && !filter.skipsChildren(el)) {
+        const candidates = el.querySelectorAll('[translate]')
+        outer: for (let i = candidates.length - 1; i >= 0; i--) {
+          const cand = candidates[i]!
+          if (!isTranslateYes(cand)) continue
+          for (let cur = cand.parentElement; cur && cur !== el; cur = cur.parentElement) {
+            if (filter.skipsHard(cur) || filter.skipsChildren(cur) || isTranslateYes(cur)) {
+              continue outer
+            }
+          }
+          stack.push(cand)
+        }
+      }
+      continue
+    }
 
-    if (filter.skipsChildren(node)) continue
+    for (const attribute of translatableAttributes(el, extraAttributes)) {
+      const value = el.getAttribute(attribute)
+      if (value !== null && filter.acceptsAttribute(value)) {
+        units.push({ kind: 'attribute', element: el, attribute, source: value.trim() })
+      }
+    }
 
-    // A block whose children are all inline is translated as one sentence.
-    // Its descendants still need visiting for attributes and shadow roots, so
-    // the walk continues either way, only the text handling differs.
+    if (collectShadow) {
+      const shadow =
+        el.shadowRoot ??
+        (globalThis as Record<symbol, { roots: WeakMap<Element, ShadowRoot> } | undefined>)[
+          SHADOW_REGISTRY_KEY
+        ]?.roots.get(el)
+      if (shadow) shadowRoots.push(shadow)
+    }
+
+    if (collectIframes && el.tagName.toUpperCase() === 'IFRAME') {
+      iframes.push(el as HTMLIFrameElement)
+    }
+
+    if (filter.skipsChildren(el)) continue
+
     if (useSegments) {
-      const block = serializeBlock(node, filter)
+      const block = serializeBlock(el, filter)
       if (block) {
         units.push(block)
         segmentedNodes ??= new Set()
@@ -97,27 +109,26 @@ export function scan(
       }
     }
 
-    pushChildren(stack, node)
+    pushChildren(stack, el)
   }
 
-  return { units, shadowRoots }
+  return { units, shadowRoots, iframes }
 }
 
-/**
- * Whether any ancestor has opted this node out.
- *
- * Needed on the observer path: a node appended inside `<code>` or inside a
- * `translate="no"` subtree arrives as its own mutation record, with no ancestor
- * context, so the skip rules have to be re-checked upwards. Stops at a shadow
- * boundary, since each root is scanned on its own terms.
- */
+/** Whether any ancestor (up to ShadowRoot/Document) has opted this node out. */
 export function isSkippedContext(node: Node, filter: TranslationFilter): boolean {
   let current = node.parentNode
+  let translateEnabled = node.nodeType === 1 && isTranslateYes(node as Element)
+
   while (current) {
-    if (isElement(current)) {
-      if (filter.skipsSubtree(current) || filter.skipsChildren(current)) return true
+    if (current.nodeType === 1) {
+      const el = current as Element
+      if (filter.skipsHard(el) || filter.skipsChildren(el)) return true
+      if (!translateEnabled) {
+        if (isTranslateYes(el)) translateEnabled = true
+        else if (filter.skipsSubtree(el)) return true
+      }
     } else if (current.nodeType === 11 || current.nodeType === 9) {
-      // ShadowRoot or Document, nothing above this is ours to inspect.
       return false
     }
     current = current.parentNode
@@ -125,64 +136,10 @@ export function isSkippedContext(node: Node, filter: TranslationFilter): boolean
   return false
 }
 
-function resolveStart(root: Node): Node {
-  // Starting at `documentElement` rather than the document keeps `<head>` in
-  // scope, which is where `<title>` and the Open Graph descriptions live.
-  if (isDocument(root)) return root.documentElement ?? root
-  return root
-}
-
 /** Reverse-push so the stack yields children in document order. */
 function pushChildren(stack: Node[], parent: Node): void {
   const children = parent.childNodes
   for (let i = children.length - 1; i >= 0; i--) {
-    const child = children[i]
-    if (child) stack.push(child)
+    stack.push(children[i]!)
   }
-}
-
-function toTextUnit(node: Text, filter: TranslationFilter): TextUnit | null {
-  if (!filter.acceptsText(node)) return null
-  const { prefix, core, suffix } = splitWhitespace(node.nodeValue ?? '')
-  return { kind: 'text', node, source: core, prefix, suffix }
-}
-
-function collectAttributes(
-  element: Element,
-  filter: TranslationFilter,
-  extra: readonly string[],
-  into: TranslationUnit[],
-): void {
-  for (const attribute of translatableAttributes(element, extra)) {
-    const value = element.getAttribute(attribute)
-    if (value === null || !filter.acceptsAttribute(value)) continue
-    const unit: AttributeUnit = {
-      kind: 'attribute',
-      element,
-      attribute,
-      source: value.trim(),
-    }
-    into.push(unit)
-  }
-}
-
-function collectShadowRoot(element: Element, into: ShadowRoot[]): void {
-  const shadow = element.shadowRoot
-  if (shadow) into.push(shadow)
-}
-
-function isElement(node: unknown): node is Element {
-  return isNode(node) && node.nodeType === 1
-}
-
-function isText(node: unknown): node is Text {
-  return isNode(node) && node.nodeType === 3
-}
-
-function isDocument(node: unknown): node is Document {
-  return isNode(node) && node.nodeType === 9
-}
-
-function isNode(value: unknown): value is Node {
-  return typeof value === 'object' && value !== null && 'nodeType' in value
 }

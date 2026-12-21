@@ -20,7 +20,6 @@ export const DEFAULT_ATTRIBUTES: readonly string[] = [
   'aria-description',
   'aria-roledescription',
   'aria-valuetext',
-  'aria-keyshortcuts',
 ]
 
 /**
@@ -74,7 +73,7 @@ export const SKIP_CONTENT_TAGS: ReadonlySet<string> = new Set([
   'IFRAME',
   'OBJECT',
   'EMBED',
-  'SVG-STYLE',
+  'METADATA',
 ])
 
 /**
@@ -111,6 +110,7 @@ export const INLINE_TAGS: ReadonlySet<string> = new Set([
   'SUB',
   'SUP',
   'TIME',
+  'TSPAN',
   'U',
   'VAR',
   'WBR',
@@ -118,7 +118,6 @@ export const INLINE_TAGS: ReadonlySet<string> = new Set([
   'PICTURE',
   'BUTTON',
   'LABEL',
-  'SELECT',
   'INPUT',
 ])
 

@@ -1,4 +1,4 @@
-import type { LanguageCode, Provider } from '../types.js'
+import type { Provider } from '../types.js'
 
 /**
  * Chrome's built-in on-device Translator API, shipped from Chrome 138.
@@ -44,13 +44,10 @@ export interface ChromeBuiltInOptions {
 }
 
 function factory(): TranslatorFactory | null {
-  const candidate = (globalThis as { Translator?: unknown }).Translator
-  if (!candidate || typeof candidate !== 'object') return null
-  const maybe = candidate as Partial<TranslatorFactory>
-  if (typeof maybe.availability !== 'function' || typeof maybe.create !== 'function') {
-    return null
-  }
-  return candidate as TranslatorFactory
+  const api = (globalThis as { Translator?: Partial<TranslatorFactory> }).Translator
+  return api && typeof api.availability === 'function' && typeof api.create === 'function'
+    ? (api as TranslatorFactory)
+    : null
 }
 
 /** Whether this browser exposes the on-device translator at all. */
@@ -65,36 +62,6 @@ export function chromeBuiltIn(options: ChromeBuiltInOptions = {}): Provider {
   // for as long as the page keeps the same target language.
   const instances = new Map<string, Promise<TranslatorInstance>>()
 
-  const instanceFor = (
-    from: LanguageCode,
-    to: LanguageCode,
-  ): Promise<TranslatorInstance> => {
-    const key = `${from}->${to}`
-    let existing = instances.get(key)
-    if (!existing) {
-      const api = factory()
-      if (!api) return Promise.reject(new Error('lingoweave: Translator API unavailable'))
-
-      existing = api.create({
-        sourceLanguage: from,
-        targetLanguage: to,
-        monitor: options.onDownloadProgress
-          ? (monitor) => {
-              monitor.addEventListener('downloadprogress', (event) => {
-                const loaded = (event as Event & { loaded?: number }).loaded
-                if (typeof loaded === 'number') options.onDownloadProgress?.(loaded)
-              })
-            }
-          : undefined,
-      })
-
-      // A failed create must not be cached, or the pair is dead for the session.
-      existing.catch(() => instances.delete(key))
-      instances.set(key, existing)
-    }
-    return existing
-  }
-
   return {
     id: 'chrome-builtin',
     costPerMillionChars: 0,
@@ -104,23 +71,55 @@ export function chromeBuiltIn(options: ChromeBuiltInOptions = {}): Provider {
 
     async available(from, to) {
       const api = factory()
-      if (!api) return false
-      if (from === to) return false
-
+      if (!api || from === to) return false
       try {
         const state = await api.availability({ sourceLanguage: from, targetLanguage: to })
-        if (state === 'available') return true
-        return allowDownload && (state === 'downloadable' || state === 'downloading')
+        return (
+          state === 'available' ||
+          (allowDownload &&
+            (state === 'downloading' ||
+              (state === 'downloadable' &&
+                (globalThis as { navigator?: { userActivation?: { isActive?: boolean } } })
+                  .navigator?.userActivation?.isActive !== false)))
+        )
       } catch {
         return false
       }
     },
 
     async translate(texts, from, to) {
-      const instance = await instanceFor(from, to)
+      const key = `${from}->${to}`
+      let pending = instances.get(key)
+      if (!pending) {
+        const api = factory()
+        if (!api) throw new Error('lingoweave: Translator unavailable')
+
+        pending = api.create({
+          sourceLanguage: from,
+          targetLanguage: to,
+          monitor:
+            options.onDownloadProgress &&
+            ((monitor) =>
+              monitor.addEventListener('downloadprogress', (event) => {
+                const loaded = (event as Event & { loaded?: number }).loaded
+                if (typeof loaded === 'number') options.onDownloadProgress!(loaded)
+              })),
+        })
+
+        // A failed create must not be cached, or the pair is dead for the session.
+        pending.catch(() => instances.delete(key))
+        instances.set(key, pending)
+      }
+      const instance = await pending
       const out: string[] = []
       for (const text of texts) out.push(await instance.translate(text))
       return out
+    },
+
+    async destroy() {
+      const pending = [...instances.values()]
+      instances.clear()
+      await Promise.all(pending.map((entry) => entry.then((i) => i.destroy?.()).catch(() => {})))
     },
   }
 }
@@ -130,25 +129,34 @@ export function chromeBuiltIn(options: ChromeBuiltInOptions = {}): Provider {
  * language when `<html lang>` is missing or wrong.
  */
 export async function detectLanguageOnDevice(sample: string): Promise<string | null> {
-  const candidate = (globalThis as { LanguageDetector?: unknown }).LanguageDetector
-  if (!candidate || typeof candidate !== 'object') return null
+  const api = (
+    globalThis as {
+      LanguageDetector?: {
+        availability?: () => Promise<string>
+        create?: () => Promise<{
+          detect(text: string): Promise<Array<{ detectedLanguage: string; confidence: number }>>
+          destroy?: () => void
+        }>
+      }
+    }
+  ).LanguageDetector
+  if (typeof api?.create !== 'function') return null
 
-  const api = candidate as {
-    availability?: () => Promise<string>
-    create?: () => Promise<{
-      detect(text: string): Promise<Array<{ detectedLanguage: string; confidence: number }>>
-    }>
-  }
-  if (typeof api.create !== 'function') return null
-
+  let detector: { destroy?: () => void } | undefined
   try {
-    const detector = await api.create()
-    const results = await detector.detect(sample)
-    const best = results[0]
+    if (typeof api.availability === 'function' && (await api.availability()) !== 'available') {
+      return null
+    }
+    const inst = (detector = await api.create())
+    const best = (await inst.detect(sample))?.[0]
     // Below this the guess is noise, and guessing wrong is worse than not
     // guessing: it would translate from the wrong language.
     return best && best.confidence > 0.5 ? best.detectedLanguage : null
   } catch {
     return null
+  } finally {
+    try {
+      detector?.destroy?.()
+    } catch {}
   }
 }
